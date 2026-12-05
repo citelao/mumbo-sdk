@@ -33,11 +33,15 @@ pub struct MumbleClient {
 
     outgoing: mpsc::UnboundedSender<crate::ClientToServerMessage>,
 
-    // Shared across clones so the audio loop sees mute changes immediately,
-    // without waiting for the server to echo our UserState back.
-    // `own_mute` is only the user's own mute choice; deafening mutes too, but
-    // doesn't change it, so undeafening returns to it. Read the effective
-    // mute with `is_self_muted`.
+    /// Desired explicit mute state.
+    ///
+    /// This is separate from the actual mute state of the client---deafening
+    /// mutes too. This variable tracks what the mute value will be when
+    /// undeafened. For the client's current mute state (factoring in
+    /// deafening), use [`is_self_muted`](Self::is_self_muted).
+    ///
+    /// Shared across clones so the audio loop sees mute changes immediately,
+    /// without waiting for the server to echo our UserState back.
     own_mute: Arc<AtomicBool>,
     self_deafened: Arc<AtomicBool>,
 
@@ -697,20 +701,20 @@ impl MumbleClient {
         )))
     }
 
-    /// Deafens or undeafens us. Deafened, the server sends us no voice.
+    /// Deafen or undeafen us.
     ///
-    /// Murmur ties deafening to muting: deafening also mutes (and everyone
-    /// sees us as both), and unmuting also undeafens. Like the official
-    /// client, undeafening returns to our own mute choice: the one from
-    /// before deafening, or from [`set_self_mute`](Self::set_self_mute) since.
+    /// Deafened, the server sends us no voice. Deafened also implicitly sets
+    /// muted, so we send no mic audio either; undeafening returns to previous
+    /// mute state.
     pub fn set_self_deaf(&self, deafened: bool) -> Result<(), MumbleConnectionError> {
         self.self_deafened.store(deafened, Ordering::Relaxed);
+        // If deafening, we mute, too.
+        // If undeafening, we return to previous mute state.
+        let desired_mute = deafened || self.own_mute.load(Ordering::Relaxed);
         self.send(crate::ClientToServerMessage::UserState(Box::new(
             crate::raw::UserState {
                 self_deaf: Some(deafened),
-                // Deafening set the server's mute, so undeafening must send
-                // our own mute choice to restore it.
-                self_mute: Some(deafened || self.own_mute.load(Ordering::Relaxed)),
+                self_mute: Some(desired_mute),
                 ..Default::default()
             },
         )))

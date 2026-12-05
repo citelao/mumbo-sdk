@@ -11,7 +11,7 @@
 use mumbo_sdk::client::{ConnectionOptions, connect};
 
 #[tokio::main(flavor = "current_thread")]
-pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = ConnectionOptions {
         server: std::env::var("MUMBLE_SERVER").unwrap_or("localhost".into()),
         port: Some(std::env::var("MUMBLE_PORT").map_or(Ok(64738), |p| p.parse())?),
@@ -39,4 +39,13 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     connection.client.disconnect();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore = "needs a live Mumble server; see CONTRIBUTING.md"]
+    fn runs_against_a_live_server() {
+        super::main().unwrap();
+    }
 }
