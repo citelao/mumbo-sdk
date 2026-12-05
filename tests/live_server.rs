@@ -352,6 +352,7 @@ async fn users_deafened_before_we_join_are_muted_too() {
 async fn deafened_users_hear_no_voice() {
     let talker = join("deafened-talker").await;
     let mut listener = join("deafened-listener").await;
+    let mut witness = join("deafened-witness").await;
     let talker_session = my_session(&talker);
 
     listener.client.set_self_deaf(true).unwrap();
@@ -361,8 +362,14 @@ async fn deafened_users_hear_no_voice() {
     .await;
     talker.client.send_audio(&fake_opus(1), 0, false).unwrap();
 
-    // Packets are relayed in order, so if the server had sent the first one,
-    // it would arrive before this.
+    // Voice (over UDP) and our undeafen (over TCP) are handled on different
+    // server threads, so undeafening now could beat the first packet. Once
+    // the witness has it, the server has already routed it past us.
+    let first = next_packet_from(&mut witness, talker_session).await;
+    assert_eq!(first.opus_data, fake_opus(1));
+
+    // Packets are relayed in order, so if the server had sent us the first
+    // one, it would arrive before this.
     listener.client.set_self_deaf(false).unwrap();
     until(&mut listener, "the server to confirm the undeafen", |s| {
         (!s.current_user()?.self_deaf).then_some(())
