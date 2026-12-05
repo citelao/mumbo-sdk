@@ -39,8 +39,6 @@ cargo test --test live_server -- --ignored
 cargo test --examples -- --ignored
 ```
 
-Give each example in `examples/` an inline `#[ignore]`d test that runs it against the live server, so examples don't rot.
-
 To use custom servers, ports, or passwords, use `MUMBLE_SERVER`, `MUMBLE_PORT`, and `MUMBLE_PASSWORD`:
 
 ```bash
