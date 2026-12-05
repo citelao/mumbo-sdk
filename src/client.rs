@@ -36,6 +36,7 @@ pub struct MumbleClient {
     // Shared across clones so the audio loop sees mute changes immediately,
     // without waiting for the server to echo our UserState back.
     self_muted: Arc<AtomicBool>,
+    self_deafened: Arc<AtomicBool>,
 
     // Whether voice currently goes over UDP (vs. the TCP tunnel).
     voice_over_udp: Arc<AtomicBool>,
@@ -348,6 +349,7 @@ async fn connect_over(
             cancel: cancellation_token,
             outgoing: server_tx,
             self_muted: Arc::new(AtomicBool::new(false)),
+            self_deafened: Arc::new(AtomicBool::new(false)),
             voice_over_udp,
         },
         events: events_rx,
@@ -676,6 +678,34 @@ impl MumbleClient {
                 ..Default::default()
             },
         )))
+    }
+
+    /// Deafens or undeafens us. Deafened, the server sends us no voice.
+    /// Deafening also mutes, as in the official client; undeafening leaves
+    /// the mute as it is (use [`set_self_mute`](Self::set_self_mute)).
+    pub fn set_self_deaf(&self, deafened: bool) -> Result<(), MumbleConnectionError> {
+        self.self_deafened.store(deafened, Ordering::Relaxed);
+        if deafened {
+            self.self_muted.store(true, Ordering::Relaxed);
+        }
+        self.send(crate::ClientToServerMessage::UserState(Box::new(
+            crate::raw::UserState {
+                self_deaf: Some(deafened),
+                self_mute: deafened.then_some(true),
+                ..Default::default()
+            },
+        )))
+    }
+
+    /// Whether we asked to be deafened. Takes effect immediately, before the
+    /// server confirms, so the audio engine can stop playback at once.
+    pub fn is_self_deafened(&self) -> bool {
+        self.self_deafened.load(Ordering::Relaxed)
+    }
+
+    /// Whether we asked to be muted (directly, or by deafening).
+    pub fn is_self_muted(&self) -> bool {
+        self.self_muted.load(Ordering::Relaxed)
     }
 
     pub fn set_channel(&self, channel_id: u32) -> Result<(), MumbleConnectionError> {
@@ -1377,6 +1407,32 @@ mod tests {
             ),
             (vec![], 2, true)
         );
+    }
+
+    #[tokio::test]
+    async fn deafening_also_mutes_and_stops_our_voice() {
+        let (connection, mut server) = connected().await;
+
+        connection.client.set_self_deaf(true).unwrap();
+        let state = server.receive_message::<raw::UserState>().await;
+        assert_eq!(state.self_deaf, Some(true));
+        assert_eq!(state.self_mute, Some(true));
+        assert!(connection.client.is_self_deafened());
+        assert!(connection.client.is_self_muted());
+
+        // Muted, so only the terminator of a burst goes out, without voice.
+        connection.client.send_audio(&[1], 1, false).unwrap();
+        connection.client.send_audio(&[2], 2, true).unwrap();
+        let audio = server.receive_audio().await;
+        assert_eq!(audio.frame_number, 2);
+        assert!(audio.opus_data.is_empty());
+
+        // Undeafening leaves the mute alone.
+        connection.client.set_self_deaf(false).unwrap();
+        let state = server.receive_message::<raw::UserState>().await;
+        assert_eq!(state.self_deaf, Some(false));
+        assert_eq!(state.self_mute, None);
+        assert!(connection.client.is_self_muted());
     }
 
     #[tokio::test]
