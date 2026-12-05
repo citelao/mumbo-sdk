@@ -752,6 +752,31 @@ impl MumbleClient {
         )))
     }
 
+    /// Asks for a user's connection statistics; the server answers with a
+    /// `UserStats`. `stats_only` skips the certificate and version details.
+    pub fn request_user_stats(
+        &self,
+        session: u32,
+        stats_only: bool,
+    ) -> Result<(), MumbleConnectionError> {
+        self.send(crate::ClientToServerMessage::UserStats(Box::new(
+            crate::raw::UserStats {
+                session: Some(session),
+                stats_only: Some(stats_only),
+                ..Default::default()
+            },
+        )))
+    }
+
+    /// Asks for large fields the server leaves out of state updates and
+    /// sends only on request: avatars, comments, and channel descriptions.
+    pub fn request_blobs(
+        &self,
+        request: crate::raw::RequestBlob,
+    ) -> Result<(), MumbleConnectionError> {
+        self.send(crate::ClientToServerMessage::RequestBlob(request))
+    }
+
     /// Compares the mute we last requested against the one the server last
     /// reported for us. Until the server's `UserState` arrives, the two differ.
     pub fn self_mute_status(&self) -> SelfMuteStatus {

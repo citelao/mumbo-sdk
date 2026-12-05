@@ -231,6 +231,8 @@ pub enum ClientToServerMessage {
     TextMessage(raw::TextMessage),
     UserState(Box<raw::UserState>),
     CryptSetup(raw::CryptSetup),
+    UserStats(Box<raw::UserStats>),
+    RequestBlob(raw::RequestBlob),
 }
 
 impl ClientToServerMessage {
@@ -261,6 +263,12 @@ impl ClientToServerMessage {
             }
             ClientToServerMessage::CryptSetup(msg) => {
                 Ok((raw::CryptSetup::TYPE_ID, msg.encode_to_vec()))
+            }
+            ClientToServerMessage::UserStats(msg) => {
+                Ok((raw::UserStats::TYPE_ID, msg.encode_to_vec()))
+            }
+            ClientToServerMessage::RequestBlob(msg) => {
+                Ok((raw::RequestBlob::TYPE_ID, msg.encode_to_vec()))
             }
         }
     }
