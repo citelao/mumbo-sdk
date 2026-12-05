@@ -447,6 +447,56 @@ async fn others_stats_leave_out_their_client_details() {
     assert!(stats.certificates.is_empty(), "{stats:?}");
 }
 
+#[tokio::test]
+#[ignore = "needs a live Mumble server; see the top of this file"]
+async fn short_comments_arrive_inline() {
+    let commenter = join("short-commenter").await;
+    let mut reader = join("short-comment-reader").await;
+    let commenter_session = my_session(&commenter);
+
+    let comment = unique_text("short comment");
+    commenter.client.set_self_comment(comment.clone()).unwrap();
+    until(&mut reader, "the comment", |s| {
+        (s.users.get(&commenter_session)?.comment.as_ref() == Some(&comment)).then_some(())
+    })
+    .await;
+}
+
+/// Murmur sends comments of 128 bytes or more only as a hash, and the text
+/// only on request.
+#[tokio::test]
+#[ignore = "needs a live Mumble server; see the top of this file"]
+async fn long_comments_arrive_as_a_hash_then_on_request() {
+    let commenter = join("long-commenter").await;
+    let mut reader = join("long-comment-reader").await;
+    let commenter_session = my_session(&commenter);
+
+    let comment = unique_text(&"long comment ".repeat(20));
+    commenter.client.set_self_comment(comment.clone()).unwrap();
+    until(&mut reader, "the comment's hash", |s| {
+        let user = s.users.get(&commenter_session)?;
+        user.comment_hash.is_some().then_some(())
+    })
+    .await;
+    {
+        let state = reader.client.state();
+        let state = state.lock().unwrap();
+        assert_eq!(state.users[&commenter_session].comment, None);
+    }
+
+    reader
+        .client
+        .request_blobs(mumbo_sdk::raw::RequestBlob {
+            session_comment: vec![commenter_session],
+            ..Default::default()
+        })
+        .unwrap();
+    until(&mut reader, "the requested comment", |s| {
+        (s.users.get(&commenter_session)?.comment.as_ref() == Some(&comment)).then_some(())
+    })
+    .await;
+}
+
 /// Receives the next voice packet `sender` sent to `listener`.
 async fn next_packet_from(listener: &mut Connection, sender: u32) -> mumbo_sdk::raw_udp::Audio {
     let packet = timeout(TIMEOUT, async {

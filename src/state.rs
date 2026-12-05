@@ -37,12 +37,20 @@ pub struct User {
     // Whether the user is recording
     pub recording: bool,
 
+    /// The user's comment (HTML), if they have one and we have its text.
+    /// Murmur sends long comments only as [`comment_hash`](Self::comment_hash);
+    /// fetch the text with
+    /// [`request_blobs`](crate::client::MumbleClient::request_blobs).
+    pub comment: Option<String>,
+
+    /// Identifies the comment's current text, for comments Murmur sends only
+    /// on request. `comment` is `None` until it's requested.
+    pub comment_hash: Option<Vec<u8>>,
+
     // actor?
     // user_id?
     // texture?
-    // comment?
     // hash?
-    // comment_hash?
     // texture_hash?
     // temporary_access_tokens?
     // listening_channel_add?
@@ -324,6 +332,22 @@ impl MumbleState {
                 merge(&mut user.self_deaf, m.self_deaf);
                 merge(&mut user.priority_speaker, m.priority_speaker);
                 merge(&mut user.recording, m.recording);
+                if let Some(hash) = m.comment_hash {
+                    if user.comment_hash.as_ref() != Some(&hash) {
+                        // The comment changed, so the text we have is stale.
+                        user.comment = None;
+                    }
+                    user.comment_hash = Some(hash);
+                }
+                if let Some(comment) = m.comment {
+                    if comment.is_empty() {
+                        // An empty comment removes it.
+                        user.comment = None;
+                        user.comment_hash = None;
+                    } else {
+                        user.comment = Some(comment);
+                    }
+                }
                 // Murmur drops all voice from a muted user, including the
                 // packet that would end their burst, so end it here. See the
                 // early return in `Server::processMsg`:
@@ -645,6 +669,17 @@ mod tests {
                     name: Some("Alice".to_string()),
                     channel_id: Some(3),
                     self_mute: Some(true),
+                    comment_hash: Some(vec![0xab, 0xcd]),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        // As if requested with `request_blobs`.
+        state
+            .apply(crate::ServerToClientMessage::UserState(
+                crate::raw::UserState {
+                    session: Some(7),
+                    comment: Some("Hi, I'm <b>Alice</b>".to_string()),
                     ..Default::default()
                 },
             ))
@@ -1320,5 +1355,61 @@ mod tests {
 
             assert!(speaking(&state).is_empty(), "{name}");
         }
+    }
+
+    fn comment_update(
+        comment: Option<&str>,
+        comment_hash: Option<&[u8]>,
+    ) -> crate::ServerToClientMessage {
+        crate::ServerToClientMessage::UserState(crate::raw::UserState {
+            session: Some(1),
+            comment: comment.map(str::to_string),
+            comment_hash: comment_hash.map(<[u8]>::to_vec),
+            ..Default::default()
+        })
+    }
+
+    fn comment_of(state: &MumbleState) -> (Option<&str>, Option<&[u8]>) {
+        let user = &state.users[&1];
+        (user.comment.as_deref(), user.comment_hash.as_deref())
+    }
+
+    #[test]
+    fn requested_comments_fill_in_their_hash() {
+        let mut state = MumbleState::default();
+        state.apply(user_state(1, "Alice")).unwrap();
+
+        state.apply(comment_update(None, Some(&[1]))).unwrap();
+        assert_eq!(comment_of(&state), (None, Some(&[1][..])));
+
+        // The answer to `request_blobs` has the text, but no hash.
+        state.apply(comment_update(Some("Hi"), None)).unwrap();
+        assert_eq!(comment_of(&state), (Some("Hi"), Some(&[1][..])));
+
+        // The same hash again (e.g. in a mute update) keeps the text.
+        state.apply(comment_update(None, Some(&[1]))).unwrap();
+        assert_eq!(comment_of(&state), (Some("Hi"), Some(&[1][..])));
+    }
+
+    #[test]
+    fn a_new_comment_hash_makes_the_text_stale() {
+        let mut state = MumbleState::default();
+        state.apply(user_state(1, "Alice")).unwrap();
+        state.apply(comment_update(None, Some(&[1]))).unwrap();
+        state.apply(comment_update(Some("Hi"), None)).unwrap();
+
+        state.apply(comment_update(None, Some(&[2]))).unwrap();
+        assert_eq!(comment_of(&state), (None, Some(&[2][..])));
+    }
+
+    #[test]
+    fn empty_comments_remove_the_comment() {
+        let mut state = MumbleState::default();
+        state.apply(user_state(1, "Alice")).unwrap();
+        state.apply(comment_update(None, Some(&[1]))).unwrap();
+        state.apply(comment_update(Some("Hi"), None)).unwrap();
+
+        state.apply(comment_update(Some(""), None)).unwrap();
+        assert_eq!(comment_of(&state), (None, None));
     }
 }

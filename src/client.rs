@@ -752,6 +752,16 @@ impl MumbleClient {
         )))
     }
 
+    /// Sets our comment (HTML), shown to other users; empty removes it.
+    pub fn set_self_comment(&self, comment: String) -> Result<(), MumbleConnectionError> {
+        self.send(crate::ClientToServerMessage::UserState(Box::new(
+            crate::raw::UserState {
+                comment: Some(comment),
+                ..Default::default()
+            },
+        )))
+    }
+
     /// Asks for a user's connection statistics; the server answers with a
     /// `UserStats`. `stats_only` skips the certificate and version details.
     pub fn request_user_stats(
