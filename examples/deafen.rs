@@ -9,9 +9,17 @@
 //! `MUMBLE_PASSWORD`.
 
 use mumbo_sdk::client::{ConnectionOptions, connect};
+use mumbo_sdk::state::User;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let me = deafen().await?;
+    println!("{} is deafened (and muted: {})", me.name, me.self_mute);
+    Ok(())
+}
+
+/// Connects, deafens, and returns ourselves as the server confirmed it.
+async fn deafen() -> Result<User, Box<dyn std::error::Error>> {
     let options = ConnectionOptions {
         server: std::env::var("MUMBLE_SERVER").unwrap_or("localhost".into()),
         port: Some(std::env::var("MUMBLE_PORT").map_or(Ok(64738), |p| p.parse())?),
@@ -27,25 +35,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The state updates once the server confirms.
     let state = connection.client.state();
-    loop {
+    let me = loop {
         if let Some(me) = state.lock().unwrap().current_user()
             && me.self_deaf
         {
-            println!("{} is deafened (and muted: {})", me.name, me.self_mute);
-            break;
+            break me.clone();
         }
         connection.events.recv().await.ok_or("disconnected")?;
-    }
+    };
 
     connection.client.disconnect();
-    Ok(())
+    Ok(me)
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
+    #[tokio::test]
     #[ignore = "needs a live Mumble server; see CONTRIBUTING.md"]
-    fn runs_against_a_live_server() {
-        super::main().unwrap();
+    async fn deafening_also_mutes() {
+        let me = super::deafen().await.unwrap();
+        assert!(me.is_me);
+        assert!(me.self_deaf);
+        assert!(me.self_mute, "the server mutes deafened users");
     }
 }
