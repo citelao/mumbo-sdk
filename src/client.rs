@@ -35,11 +35,11 @@ pub struct MumbleClient {
 
     // Shared across clones so the audio loop sees mute changes immediately,
     // without waiting for the server to echo our UserState back.
-    self_muted: Arc<AtomicBool>,
+    // `own_mute` is only the user's own mute choice; deafening mutes too, but
+    // doesn't change it, so undeafening returns to it. Read the effective
+    // mute with `is_self_muted`.
+    own_mute: Arc<AtomicBool>,
     self_deafened: Arc<AtomicBool>,
-    // Whether undeafening should unmute: deafening muted us, and we weren't
-    // muted before. Mirrors the official client's `unmuteOnUndeaf`.
-    unmute_on_undeaf: Arc<AtomicBool>,
 
     // Whether voice currently goes over UDP (vs. the TCP tunnel).
     voice_over_udp: Arc<AtomicBool>,
@@ -360,9 +360,8 @@ async fn connect_over(
             state,
             cancel: cancellation_token,
             outgoing: server_tx,
-            self_muted: Arc::new(AtomicBool::new(false)),
+            own_mute: Arc::new(AtomicBool::new(false)),
             self_deafened: Arc::new(AtomicBool::new(false)),
-            unmute_on_undeaf: Arc::new(AtomicBool::new(false)),
             voice_over_udp,
         },
         events: events_rx,
@@ -588,7 +587,7 @@ impl MumbleClient {
         frame_counter: u64,
         is_terminator: bool,
     ) -> Result<(), MumbleConnectionError> {
-        let muted = self.self_muted.load(Ordering::Relaxed);
+        let muted = self.is_self_muted();
         if muted && !is_terminator {
             return Ok(());
         }
@@ -686,11 +685,10 @@ impl MumbleClient {
     ///
     /// Unmuting also undeafens, as Murmur does.
     pub fn set_self_mute(&self, muted: bool) -> Result<(), MumbleConnectionError> {
-        self.self_muted.store(muted, Ordering::Relaxed);
+        self.own_mute.store(muted, Ordering::Relaxed);
         if !muted {
             self.self_deafened.store(false, Ordering::Relaxed);
         }
-        self.unmute_on_undeaf.store(false, Ordering::Relaxed);
         self.send(crate::ClientToServerMessage::UserState(Box::new(
             crate::raw::UserState {
                 self_mute: Some(muted),
@@ -703,30 +701,16 @@ impl MumbleClient {
     ///
     /// Murmur ties deafening to muting: deafening also mutes (and everyone
     /// sees us as both), and unmuting also undeafens. Like the official
-    /// client, undeafening restores the mute from before we deafened.
+    /// client, undeafening returns to our own mute choice: the one from
+    /// before deafening, or from [`set_self_mute`](Self::set_self_mute) since.
     pub fn set_self_deaf(&self, deafened: bool) -> Result<(), MumbleConnectionError> {
-        let unmute = if deafened {
-            let was_muted = self.self_muted.swap(true, Ordering::Relaxed);
-            // Deafening again must not forget the mute from before the first.
-            if !self.self_deafened.load(Ordering::Relaxed) {
-                self.unmute_on_undeaf.store(!was_muted, Ordering::Relaxed);
-            }
-            false
-        } else {
-            self.unmute_on_undeaf.swap(false, Ordering::Relaxed)
-        };
-        if unmute {
-            self.self_muted.store(false, Ordering::Relaxed);
-        }
         self.self_deafened.store(deafened, Ordering::Relaxed);
         self.send(crate::ClientToServerMessage::UserState(Box::new(
             crate::raw::UserState {
                 self_deaf: Some(deafened),
-                self_mute: if deafened {
-                    Some(true)
-                } else {
-                    unmute.then_some(false)
-                },
+                // Deafening set the server's mute, so undeafening must send
+                // our own mute choice to restore it.
+                self_mute: Some(deafened || self.own_mute.load(Ordering::Relaxed)),
                 ..Default::default()
             },
         )))
@@ -740,7 +724,7 @@ impl MumbleClient {
 
     /// Whether we asked to be muted (directly, or by deafening).
     pub fn is_self_muted(&self) -> bool {
-        self.self_muted.load(Ordering::Relaxed)
+        self.own_mute.load(Ordering::Relaxed) || self.is_self_deafened()
     }
 
     pub fn set_channel(&self, channel_id: u32) -> Result<(), MumbleConnectionError> {
@@ -755,7 +739,7 @@ impl MumbleClient {
     /// Compares the mute we last requested against the one the server last
     /// reported for us. Until the server's `UserState` arrives, the two differ.
     pub fn self_mute_status(&self) -> SelfMuteStatus {
-        let requested = self.self_muted.load(Ordering::Relaxed);
+        let requested = self.is_self_muted();
         let confirmed = self
             .state
             .lock()
@@ -1485,7 +1469,21 @@ mod tests {
         connection.client.set_self_deaf(false).unwrap();
         let state = server.receive_message::<raw::UserState>().await;
         assert_eq!(state.self_deaf, Some(false));
-        assert_eq!(state.self_mute, None);
+        assert_eq!(state.self_mute, Some(true));
+        assert!(connection.client.is_self_muted());
+    }
+
+    #[tokio::test]
+    async fn muting_while_deafened_stays_muted_after_undeafening() {
+        let (connection, mut server) = connected().await;
+        connection.client.set_self_deaf(true).unwrap();
+        server.receive_message::<raw::UserState>().await;
+        connection.client.set_self_mute(true).unwrap();
+        server.receive_message::<raw::UserState>().await;
+
+        connection.client.set_self_deaf(false).unwrap();
+        let state = server.receive_message::<raw::UserState>().await;
+        assert_eq!(state.self_mute, Some(true));
         assert!(connection.client.is_self_muted());
     }
 
