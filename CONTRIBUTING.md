@@ -34,7 +34,12 @@ When running the real server, we also have some integration tests:
 ```bash
 # Run integration tests against a live server
 cargo test --test live_server -- --ignored
+
+# Run the examples against a live server
+cargo test --test examples -- --ignored
 ```
+
+Each example in `examples/` needs a test in `tests/examples.rs` that runs it, so examples don't rot.
 
 To use custom servers, ports, or passwords, use `MUMBLE_SERVER`, `MUMBLE_PORT`, and `MUMBLE_PASSWORD`:
 
