@@ -283,6 +283,116 @@ async fn self_mute_is_confirmed_and_seen_by_others() {
     .await;
 }
 
+/// Murmur treats deafening as muting too, and reports both to everyone.
+#[tokio::test]
+#[ignore = "needs a live Mumble server; see the top of this file"]
+async fn self_deafen_also_mutes_and_is_seen_by_others() {
+    let mut deafener = join("deafener").await;
+    let mut listener = join("deafen-listener").await;
+    let deafener_session = my_session(&deafener);
+
+    deafener.client.set_self_deaf(true).unwrap();
+    assert!(deafener.client.is_self_deafened());
+    assert_eq!(deafener.client.self_mute_status(), SelfMuteStatus::Muting);
+    until(&mut deafener, "the server to confirm the deafen", |s| {
+        let me = s.current_user()?;
+        (me.self_deaf && me.self_mute).then_some(())
+    })
+    .await;
+    assert_eq!(deafener.client.self_mute_status(), SelfMuteStatus::Muted);
+    until(&mut listener, "the other user to see the deafen", |s| {
+        let user = s.users.get(&deafener_session)?;
+        (user.self_deaf && user.self_mute).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Mumble server; see the top of this file"]
+async fn deafened_users_hear_no_voice() {
+    let talker = join("deafened-talker").await;
+    let mut listener = join("deafened-listener").await;
+    let talker_session = my_session(&talker);
+
+    listener.client.set_self_deaf(true).unwrap();
+    until(&mut listener, "the server to confirm the deafen", |s| {
+        s.current_user()?.self_deaf.then_some(())
+    })
+    .await;
+    talker.client.send_audio(&fake_opus(1), 0, false).unwrap();
+
+    // Packets are relayed in order, so if the server had sent the first one,
+    // it would arrive before this.
+    listener.client.set_self_deaf(false).unwrap();
+    until(&mut listener, "the server to confirm the undeafen", |s| {
+        (!s.current_user()?.self_deaf).then_some(())
+    })
+    .await;
+    talker.client.send_audio(&fake_opus(2), 1, false).unwrap();
+    let next = next_packet_from(&mut listener, talker_session).await;
+    assert_eq!(next.opus_data, fake_opus(2));
+}
+
+/// Murmur undeafens anyone who unmutes, so our own record must follow.
+#[tokio::test]
+#[ignore = "needs a live Mumble server; see the top of this file"]
+async fn unmuting_also_undeafens() {
+    let mut me = join("unmute-undeafener").await;
+
+    me.client.set_self_deaf(true).unwrap();
+    until(&mut me, "the server to confirm the deafen", |s| {
+        s.current_user()?.self_deaf.then_some(())
+    })
+    .await;
+
+    me.client.set_self_mute(false).unwrap();
+    assert!(!me.client.is_self_deafened());
+    until(
+        &mut me,
+        "the server to confirm the unmute and undeafen",
+        |s| {
+            let me = s.current_user()?;
+            (!me.self_deaf && !me.self_mute).then_some(())
+        },
+    )
+    .await;
+}
+
+/// Like the official client, undeafening restores the mute from before.
+async fn check_undeafening_restores_mute(role: &str, muted_before: bool) {
+    let mut me = join(role).await;
+    if muted_before {
+        me.client.set_self_mute(true).unwrap();
+    }
+    me.client.set_self_deaf(true).unwrap();
+    until(&mut me, "the server to confirm the deafen", |s| {
+        s.current_user()?.self_deaf.then_some(())
+    })
+    .await;
+
+    me.client.set_self_deaf(false).unwrap();
+    assert_eq!(me.client.is_self_muted(), muted_before);
+    until(&mut me, "the server to confirm the undeafen", |s| {
+        let me = s.current_user()?;
+        (!me.self_deaf && me.self_mute == muted_before).then_some(())
+    })
+    .await;
+}
+
+// Murmur silently drops our own `UserState` changes past a burst of 5 (then
+// 1/s), so each case gets a fresh user rather than toggling one repeatedly.
+#[tokio::test]
+#[ignore = "needs a live Mumble server; see the top of this file"]
+async fn undeafening_unmutes_if_we_were_unmuted_before() {
+    check_undeafening_restores_mute("undeafen-unmuter", false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live Mumble server; see the top of this file"]
+async fn undeafening_stays_muted_if_we_were_muted_before() {
+    check_undeafening_restores_mute("undeafen-muter", true).await;
+}
+
 /// Receives the next voice packet `sender` sent to `listener`.
 async fn next_packet_from(listener: &mut Connection, sender: u32) -> mumbo_sdk::raw_udp::Audio {
     let packet = timeout(TIMEOUT, async {

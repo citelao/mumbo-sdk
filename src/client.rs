@@ -37,6 +37,9 @@ pub struct MumbleClient {
     // without waiting for the server to echo our UserState back.
     self_muted: Arc<AtomicBool>,
     self_deafened: Arc<AtomicBool>,
+    // Whether undeafening should unmute: deafening muted us, and we weren't
+    // muted before. Mirrors the official client's `unmuteOnUndeaf`.
+    unmute_on_undeaf: Arc<AtomicBool>,
 
     // Whether voice currently goes over UDP (vs. the TCP tunnel).
     voice_over_udp: Arc<AtomicBool>,
@@ -359,6 +362,7 @@ async fn connect_over(
             outgoing: server_tx,
             self_muted: Arc::new(AtomicBool::new(false)),
             self_deafened: Arc::new(AtomicBool::new(false)),
+            unmute_on_undeaf: Arc::new(AtomicBool::new(false)),
             voice_over_udp,
         },
         events: events_rx,
@@ -679,8 +683,14 @@ impl MumbleClient {
     /// Note: the mute/unmute message is sent over TCP, whereas voice may be
     /// sent over UDP, so the server may process some voice packets with an
     /// outdated mute/unmute state. Not likely to be an issue in practice.
+    ///
+    /// Unmuting also undeafens, as Murmur does.
     pub fn set_self_mute(&self, muted: bool) -> Result<(), MumbleConnectionError> {
         self.self_muted.store(muted, Ordering::Relaxed);
+        if !muted {
+            self.self_deafened.store(false, Ordering::Relaxed);
+        }
+        self.unmute_on_undeaf.store(false, Ordering::Relaxed);
         self.send(crate::ClientToServerMessage::UserState(Box::new(
             crate::raw::UserState {
                 self_mute: Some(muted),
@@ -690,17 +700,33 @@ impl MumbleClient {
     }
 
     /// Deafens or undeafens us. Deafened, the server sends us no voice.
-    /// Deafening also mutes, as in the official client; undeafening leaves
-    /// the mute as it is (use [`set_self_mute`](Self::set_self_mute)).
+    ///
+    /// Murmur ties deafening to muting: deafening also mutes (and everyone
+    /// sees us as both), and unmuting also undeafens. Like the official
+    /// client, undeafening restores the mute from before we deafened.
     pub fn set_self_deaf(&self, deafened: bool) -> Result<(), MumbleConnectionError> {
-        self.self_deafened.store(deafened, Ordering::Relaxed);
-        if deafened {
-            self.self_muted.store(true, Ordering::Relaxed);
+        let unmute = if deafened {
+            let was_muted = self.self_muted.swap(true, Ordering::Relaxed);
+            // Deafening again must not forget the mute from before the first.
+            if !self.self_deafened.load(Ordering::Relaxed) {
+                self.unmute_on_undeaf.store(!was_muted, Ordering::Relaxed);
+            }
+            false
+        } else {
+            self.unmute_on_undeaf.swap(false, Ordering::Relaxed)
+        };
+        if unmute {
+            self.self_muted.store(false, Ordering::Relaxed);
         }
+        self.self_deafened.store(deafened, Ordering::Relaxed);
         self.send(crate::ClientToServerMessage::UserState(Box::new(
             crate::raw::UserState {
                 self_deaf: Some(deafened),
-                self_mute: deafened.then_some(true),
+                self_mute: if deafened {
+                    Some(true)
+                } else {
+                    unmute.then_some(false)
+                },
                 ..Default::default()
             },
         )))
@@ -1437,12 +1463,40 @@ mod tests {
         assert_eq!(audio.frame_number, 2);
         assert!(audio.opus_data.is_empty());
 
-        // Undeafening leaves the mute alone.
+        // We weren't muted before deafening, so undeafening unmutes, even
+        // after deafening twice.
+        connection.client.set_self_deaf(true).unwrap();
+        server.receive_message::<raw::UserState>().await;
+        connection.client.set_self_deaf(false).unwrap();
+        let state = server.receive_message::<raw::UserState>().await;
+        assert_eq!(state.self_deaf, Some(false));
+        assert_eq!(state.self_mute, Some(false));
+        assert!(!connection.client.is_self_muted());
+    }
+
+    #[tokio::test]
+    async fn undeafening_keeps_a_mute_from_before_deafening() {
+        let (connection, mut server) = connected().await;
+        connection.client.set_self_mute(true).unwrap();
+        server.receive_message::<raw::UserState>().await;
+
+        connection.client.set_self_deaf(true).unwrap();
+        server.receive_message::<raw::UserState>().await;
         connection.client.set_self_deaf(false).unwrap();
         let state = server.receive_message::<raw::UserState>().await;
         assert_eq!(state.self_deaf, Some(false));
         assert_eq!(state.self_mute, None);
         assert!(connection.client.is_self_muted());
+    }
+
+    #[tokio::test]
+    async fn unmuting_also_undeafens() {
+        let (connection, mut server) = connected().await;
+        connection.client.set_self_deaf(true).unwrap();
+        server.receive_message::<raw::UserState>().await;
+
+        connection.client.set_self_mute(false).unwrap();
+        assert!(!connection.client.is_self_deafened());
     }
 
     #[tokio::test]
