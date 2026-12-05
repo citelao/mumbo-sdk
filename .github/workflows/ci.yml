@@ -34,11 +34,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: docker compose -f dev/mumble-server/compose.yaml up -d
       # Build while the server boots.
-      - run: cargo test --test live_server --test examples --locked --no-run
+      - run: cargo test --test live_server --examples --locked --no-run
       # The port opens before the server is ready, so wait for its log line.
       - name: Wait for the server
         run: timeout 60 sh -c 'until docker compose -f dev/mumble-server/compose.yaml logs | grep -q "Server listening"; do sleep 1; done'
-      - run: cargo test --test live_server --test examples --locked -- --ignored
+      # The tests have no timeouts of their own, so a hung one would otherwise
+      # run until the job's 6-hour limit.
+      - run: cargo test --test live_server --examples --locked -- --ignored
+        timeout-minutes: 5
       - if: failure()
         run: docker compose -f dev/mumble-server/compose.yaml logs
 
