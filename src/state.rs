@@ -348,6 +348,11 @@ impl MumbleState {
                         user.comment = Some(comment);
                     }
                 }
+                // Murmur never deafens without muting, but leaves the mute out
+                // of the user list it sends when we join:
+                // https://github.com/mumble-voip/mumble/blob/v1.5.735/src/murmur/Messages.cpp#L501-L515
+                user.mute |= user.deaf;
+                user.self_mute |= user.self_deaf;
                 // Murmur drops all voice from a muted user, including the
                 // packet that would end their burst, so end it here. See the
                 // early return in `Server::processMsg`:
@@ -1333,10 +1338,13 @@ mod tests {
     #[test]
     fn muting_a_speaking_user_stops_them_speaking() {
         type Mute = fn(&mut crate::raw::UserState);
-        let mutes: [(&str, Mute); 3] = [
+        let mutes: [(&str, Mute); 5] = [
             ("self-mute", |m| m.self_mute = Some(true)),
             ("server mute", |m| m.mute = Some(true)),
             ("suppression", |m| m.suppress = Some(true)),
+            // Deafening implies muting, though Murmur may send only the deafen.
+            ("self-deafen", |m| m.self_deaf = Some(true)),
+            ("server deafen", |m| m.deaf = Some(true)),
         ];
         for (name, mute) in mutes {
             let mut state = MumbleState::default();
@@ -1411,5 +1419,26 @@ mod tests {
 
         state.apply(comment_update(Some(""), None)).unwrap();
         assert_eq!(comment_of(&state), (None, None));
+    }
+
+    /// When we join, Murmur lists deafened users without the mute that
+    /// deafening implies.
+    #[test]
+    fn deafened_users_are_muted_too() {
+        let mut state = MumbleState::default();
+        state
+            .apply(crate::ServerToClientMessage::UserState(
+                crate::raw::UserState {
+                    session: Some(1),
+                    self_deaf: Some(true),
+                    deaf: Some(true),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+
+        let user = &state.users[&1];
+        assert!(user.self_mute);
+        assert!(user.mute);
     }
 }

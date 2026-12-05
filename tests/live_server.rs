@@ -312,6 +312,27 @@ async fn self_deafen_also_mutes_and_is_seen_by_others() {
     .await;
 }
 
+/// When we join, Murmur lists deafened users as deafened only, leaving out
+/// the mute it implies:
+/// https://github.com/mumble-voip/mumble/blob/v1.5.735/src/murmur/Messages.cpp#L512-L515
+#[tokio::test]
+#[ignore = "needs a live Mumble server; see the top of this file"]
+async fn users_deafened_before_we_join_are_muted_too() {
+    let mut deafener = join("early-deafener").await;
+    let deafener_session = my_session(&deafener);
+    deafener.client.set_self_deaf(true).unwrap();
+    until(&mut deafener, "the server to confirm the deafen", |s| {
+        s.current_user()?.self_deaf.then_some(())
+    })
+    .await;
+
+    let joiner = join("late-joiner").await;
+    let state = joiner.client.state();
+    let user = state.lock().unwrap().users[&deafener_session].clone();
+    assert!(user.self_deaf, "{user:?}");
+    assert!(user.self_mute, "deafened users are muted too: {user:?}");
+}
+
 #[tokio::test]
 #[ignore = "needs a live Mumble server; see the top of this file"]
 async fn deafened_users_hear_no_voice() {
