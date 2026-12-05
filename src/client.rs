@@ -60,6 +60,16 @@ pub enum SelfMuteStatus {
     Unmuting,
 }
 
+/// Self-deafen as the user sees it, like [`SelfMuteStatus`]. The server stops
+/// sending us voice only once it confirms, so `Deafening` may still play some.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum SelfDeafStatus {
+    Undeafened,
+    Deafening,
+    Deafened,
+    Undeafening,
+}
+
 pub struct Connection {
     pub client: MumbleClient,
 
@@ -755,6 +765,24 @@ impl MumbleClient {
             (true, false) => SelfMuteStatus::Muting,
             (true, true) => SelfMuteStatus::Muted,
             (false, true) => SelfMuteStatus::Unmuting,
+        }
+    }
+
+    /// Compares the deafen we last requested against the one the server last
+    /// reported for us, like [`self_mute_status`](Self::self_mute_status).
+    pub fn self_deaf_status(&self) -> SelfDeafStatus {
+        let requested = self.is_self_deafened();
+        let confirmed = self
+            .state
+            .lock()
+            .unwrap()
+            .current_user()
+            .is_some_and(|user| user.self_deaf);
+        match (requested, confirmed) {
+            (false, false) => SelfDeafStatus::Undeafened,
+            (true, false) => SelfDeafStatus::Deafening,
+            (true, true) => SelfDeafStatus::Deafened,
+            (false, true) => SelfDeafStatus::Undeafening,
         }
     }
 
@@ -1499,6 +1527,42 @@ mod tests {
 
         connection.client.set_self_mute(false).unwrap();
         assert!(!connection.client.is_self_deafened());
+    }
+
+    #[tokio::test]
+    async fn deafen_is_pending_until_the_server_confirms() {
+        let (connection, mut server) = connected().await;
+        let client = &connection.client;
+        assert_eq!(client.self_deaf_status(), SelfDeafStatus::Undeafened);
+
+        client.set_self_deaf(true).unwrap();
+        assert_eq!(client.self_deaf_status(), SelfDeafStatus::Deafening);
+
+        server.receive_message::<raw::UserState>().await;
+        server
+            .send(raw::UserState {
+                session: Some(2),
+                self_deaf: Some(true),
+                self_mute: Some(true),
+                ..Default::default()
+            })
+            .await;
+        wait_until(|| client.self_deaf_status() == SelfDeafStatus::Deafened).await;
+
+        // Unmuting undeafens too.
+        client.set_self_mute(false).unwrap();
+        assert_eq!(client.self_deaf_status(), SelfDeafStatus::Undeafening);
+
+        server.receive_message::<raw::UserState>().await;
+        server
+            .send(raw::UserState {
+                session: Some(2),
+                self_deaf: Some(false),
+                self_mute: Some(false),
+                ..Default::default()
+            })
+            .await;
+        wait_until(|| client.self_deaf_status() == SelfDeafStatus::Undeafened).await;
     }
 
     #[tokio::test]
