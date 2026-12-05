@@ -107,8 +107,6 @@ pub enum MumbleConnectionError {
     ProstEncodeError(#[from] prost::EncodeError),
 }
 
-/// Build with `..Default::default()` for the options you don't set, so new
-/// options don't break your code.
 #[derive(Default)]
 pub struct ConnectionOptions {
     // URL to Server, e.g. "mywebsite.chat"
