@@ -204,6 +204,30 @@
     }
   },
   {
+    "type": "UserStats",
+    "data": {
+      "session": null,
+      "stats_only": null,
+      "certificates": [],
+      "from_client": null,
+      "from_server": null,
+      "udp_packets": null,
+      "tcp_packets": null,
+      "udp_ping_avg": null,
+      "udp_ping_var": null,
+      "tcp_ping_avg": null,
+      "tcp_ping_var": null,
+      "version": null,
+      "celt_versions": [],
+      "address": null,
+      "bandwidth": null,
+      "onlinesecs": null,
+      "idlesecs": null,
+      "strong_certificate": null,
+      "opus": null
+    }
+  },
+  {
     "type": "Unknown",
     "data": {
       "type_id": 99,
@@ -467,6 +491,58 @@
       "image_message_length": 131072,
       "max_users": 100,
       "recording_allowed": true
+    }
+  },
+  {
+    "type": "UserStats",
+    "data": {
+      "session": 7,
+      "stats_only": false,
+      "certificates": [
+        [
+          48,
+          130
+        ]
+      ],
+      "from_client": {
+        "good": 100,
+        "late": 2,
+        "lost": 1,
+        "resync": 0
+      },
+      "from_server": {
+        "good": 98,
+        "late": 1,
+        "lost": 3,
+        "resync": 1
+      },
+      "udp_packets": 120,
+      "tcp_packets": 30,
+      "udp_ping_avg": 12.5,
+      "udp_ping_var": 1.5,
+      "tcp_ping_avg": 20.0,
+      "tcp_ping_var": 2.5,
+      "version": {
+        "version_v1": 67071,
+        "version_v2": 281496499716096,
+        "release": "mumbo-sdk 0.1.0",
+        "os": "macos",
+        "os_version": "15.0"
+      },
+      "celt_versions": [
+        -2147483637
+      ],
+      "address": [
+        127,
+        0,
+        0,
+        1
+      ],
+      "bandwidth": 40000,
+      "onlinesecs": 60,
+      "idlesecs": 5,
+      "strong_certificate": true,
+      "opus": true
     }
   }
 ]
