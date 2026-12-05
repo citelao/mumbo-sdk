@@ -70,6 +70,7 @@ async fn join(role: &str) -> TestConnection {
         ),
         password: Some(std::env::var("MUMBLE_PASSWORD").unwrap_or("test".into())),
         username: Some(username.clone()),
+        client_release: None,
     };
     TestConnection(
         connect(options)

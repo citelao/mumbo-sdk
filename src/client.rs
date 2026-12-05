@@ -102,6 +102,10 @@ pub struct ConnectionOptions {
 
     // Username to use
     pub username: Option<String>,
+
+    /// How we describe ourselves to the server (shown in its user info),
+    /// e.g. "blurt 0.1.0".
+    pub client_release: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -239,7 +243,12 @@ async fn connect_over(
     let version = crate::raw::Version {
         // not necessary, but nice
         os: Some(std::env::consts::OS.into()),
-        release: Some("mumbo 0.1.0".into()),
+        release: Some(
+            options
+                .client_release
+                .clone()
+                .unwrap_or_else(|| concat!("mumbo-sdk ", env!("CARGO_PKG_VERSION")).into()),
+        ),
         os_version: None,
 
         // required
@@ -897,6 +906,7 @@ mod tests {
             port: None,
             password: Some("hunter2".to_string()),
             username: Some("me".to_string()),
+            client_release: None,
         }
     }
 
