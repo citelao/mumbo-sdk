@@ -53,6 +53,11 @@ impl Drop for TestConnection {
 /// Joins the server as a new user. `role` only makes the name readable in the
 /// server's logs.
 async fn join(role: &str) -> TestConnection {
+    join_as(role, None).await
+}
+
+/// Like [`join`], naming our client `client_release` in the server's user info.
+async fn join_as(role: &str, client_release: Option<String>) -> TestConnection {
     // Unique names: a duplicate name kicks the earlier session.
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let username = format!(
@@ -70,7 +75,7 @@ async fn join(role: &str) -> TestConnection {
         ),
         password: Some(std::env::var("MUMBLE_PASSWORD").unwrap_or("test".into())),
         username: Some(username.clone()),
-        client_release: None,
+        client_release,
     };
     TestConnection(
         connect(options)
@@ -391,6 +396,55 @@ async fn undeafening_unmutes_if_we_were_unmuted_before() {
 #[ignore = "needs a live Mumble server; see the top of this file"]
 async fn undeafening_stays_muted_if_we_were_muted_before() {
     check_undeafening_restores_mute("undeafen-muter", true).await;
+}
+
+/// Asks for `session`'s stats and waits for the answer.
+async fn stats_of(connection: &mut Connection, session: u32) -> mumbo_sdk::raw::UserStats {
+    connection
+        .client
+        .request_user_stats(session, false)
+        .unwrap();
+    until_message(connection, "the user's stats", |message| match message {
+        ServerToClientMessage::UserStats(stats) if stats.session == Some(session) => Some(*stats),
+        _ => None,
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "needs a live Mumble server; see the top of this file"]
+async fn our_stats_include_our_client_release() {
+    let release = unique_text("custom release");
+    let mut me = join_as("custom-release", Some(release.clone())).await;
+    let session = my_session(&me);
+
+    let stats = stats_of(&mut me, session).await;
+    assert_eq!(stats.version.and_then(|v| v.release), Some(release));
+}
+
+#[tokio::test]
+#[ignore = "needs a live Mumble server; see the top of this file"]
+async fn the_default_client_release_names_the_sdk() {
+    let mut me = join("default-release").await;
+    let session = my_session(&me);
+
+    let stats = stats_of(&mut me, session).await;
+    let release = stats.version.and_then(|v| v.release).unwrap();
+    assert!(release.starts_with("mumbo-sdk "), "{release}");
+}
+
+/// Murmur only shows other users' versions and certificates to admins.
+#[tokio::test]
+#[ignore = "needs a live Mumble server; see the top of this file"]
+async fn others_stats_leave_out_their_client_details() {
+    let mut asker = join("stats-asker").await;
+    let other = join("stats-subject").await;
+    let other_session = my_session(&other);
+
+    let stats = stats_of(&mut asker, other_session).await;
+    assert!(stats.onlinesecs.is_some(), "{stats:?}");
+    assert!(stats.version.is_none(), "{stats:?}");
+    assert!(stats.certificates.is_empty(), "{stats:?}");
 }
 
 /// Receives the next voice packet `sender` sent to `listener`.

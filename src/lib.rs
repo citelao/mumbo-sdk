@@ -139,6 +139,8 @@ pub enum ServerToClientMessage {
     PermissionQuery(raw::PermissionQuery),
     CodecVersion(raw::CodecVersion),
     ServerConfig(raw::ServerConfig),
+    /// An answer to [`request_user_stats`](crate::client::MumbleClient::request_user_stats).
+    UserStats(Box<raw::UserStats>),
     /// A message this crate does not handle, or one that failed to decode.
     /// Surfaced rather than treated as an error, so the connection survives it.
     Unknown {
@@ -202,6 +204,9 @@ impl ServerToClientMessage {
             }
             raw::ServerConfig::TYPE_ID => {
                 ServerToClientMessage::ServerConfig(raw::ServerConfig::decode(payload)?)
+            }
+            raw::UserStats::TYPE_ID => {
+                ServerToClientMessage::UserStats(Box::new(raw::UserStats::decode(payload)?))
             }
             _ => ServerToClientMessage::Unknown {
                 type_id: msg_type,
@@ -354,6 +359,7 @@ mod tests {
             ServerToClientMessage::PermissionQuery(Default::default()),
             ServerToClientMessage::CodecVersion(Default::default()),
             ServerToClientMessage::ServerConfig(Default::default()),
+            ServerToClientMessage::UserStats(Default::default()),
             ServerToClientMessage::Unknown {
                 type_id: 99,
                 payload: vec![1, 2],
@@ -573,6 +579,43 @@ mod tests {
                 max_users: Some(100),
                 recording_allowed: Some(true),
             }),
+            ServerToClientMessage::UserStats(Box::new(raw::UserStats {
+                session: Some(7),
+                stats_only: Some(false),
+                certificates: vec![vec![0x30, 0x82]],
+                from_client: Some(raw::user_stats::Stats {
+                    good: Some(100),
+                    late: Some(2),
+                    lost: Some(1),
+                    resync: Some(0),
+                }),
+                from_server: Some(raw::user_stats::Stats {
+                    good: Some(98),
+                    late: Some(1),
+                    lost: Some(3),
+                    resync: Some(1),
+                }),
+                udp_packets: Some(120),
+                tcp_packets: Some(30),
+                udp_ping_avg: Some(12.5),
+                udp_ping_var: Some(1.5),
+                tcp_ping_avg: Some(20.0),
+                tcp_ping_var: Some(2.5),
+                version: Some(raw::Version {
+                    version_v1: Some(VERSION_V1),
+                    version_v2: Some(VERSION_V2),
+                    release: Some("mumbo-sdk 0.1.0".to_string()),
+                    os: Some("macos".to_string()),
+                    os_version: Some("15.0".to_string()),
+                }),
+                celt_versions: vec![-2147483637],
+                address: Some(vec![127, 0, 0, 1]),
+                bandwidth: Some(40000),
+                onlinesecs: Some(60),
+                idlesecs: Some(5),
+                strong_certificate: Some(true),
+                opus: Some(true),
+            })),
         ]
     }
 
@@ -596,6 +639,7 @@ mod tests {
         "PermissionQuery",
         "CodecVersion",
         "ServerConfig",
+        "UserStats",
         "Unknown",
     ];
 
@@ -625,6 +669,7 @@ mod tests {
             ServerToClientMessage::PermissionQuery(_) => "PermissionQuery",
             ServerToClientMessage::CodecVersion(_) => "CodecVersion",
             ServerToClientMessage::ServerConfig(_) => "ServerConfig",
+            ServerToClientMessage::UserStats(_) => "UserStats",
             ServerToClientMessage::Unknown { .. } => "Unknown",
         }
     }
