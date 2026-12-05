@@ -7,10 +7,12 @@ use std::time::Duration;
 
 /// Every example, by file name. `every_example_is_tested` checks this
 /// against `examples/`.
-const EXAMPLES: &[&str] = &["deafen"];
+const EXAMPLES: &[&str] = &["deafen", "user_stats"];
 
 #[path = "../examples/deafen.rs"]
 mod deafen;
+#[path = "../examples/user_stats.rs"]
+mod user_stats;
 
 /// Runs an example's `main` (which starts its own runtime) on a thread, so a
 /// hung example fails the test instead of hanging it.
@@ -30,6 +32,12 @@ fn run(main: fn() -> Result<(), Box<dyn std::error::Error>>) {
 #[ignore = "needs a live Mumble server; see the top of this file"]
 fn deafen() {
     run(deafen::main);
+}
+
+#[test]
+#[ignore = "needs a live Mumble server; see the top of this file"]
+fn user_stats() {
+    run(user_stats::main);
 }
 
 #[test]
