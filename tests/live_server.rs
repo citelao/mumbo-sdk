@@ -15,7 +15,7 @@
 //! - `MUMBLE_PASSWORD` (default: `test`)
 
 use mumbo_sdk::ServerToClientMessage;
-use mumbo_sdk::client::{Connection, ConnectionOptions, SelfMuteStatus, connect};
+use mumbo_sdk::client::{Connection, ConnectionOptions, SelfDeafStatus, SelfMuteStatus, connect};
 use mumbo_sdk::raw::permission_denied::DenyType;
 use mumbo_sdk::state::{ConnectionStatus, MumbleState, TextMessage};
 use std::ops::{Deref, DerefMut};
@@ -298,18 +298,37 @@ async fn self_deafen_also_mutes_and_is_seen_by_others() {
 
     deafener.client.set_self_deaf(true).unwrap();
     assert!(deafener.client.is_self_deafened());
+    assert_eq!(
+        deafener.client.self_deaf_status(),
+        SelfDeafStatus::Deafening
+    );
     assert_eq!(deafener.client.self_mute_status(), SelfMuteStatus::Muting);
     until(&mut deafener, "the server to confirm the deafen", |s| {
         let me = s.current_user()?;
         (me.self_deaf && me.self_mute).then_some(())
     })
     .await;
+    assert_eq!(deafener.client.self_deaf_status(), SelfDeafStatus::Deafened);
     assert_eq!(deafener.client.self_mute_status(), SelfMuteStatus::Muted);
     until(&mut listener, "the other user to see the deafen", |s| {
         let user = s.users.get(&deafener_session)?;
         (user.self_deaf && user.self_mute).then_some(())
     })
     .await;
+
+    deafener.client.set_self_deaf(false).unwrap();
+    assert_eq!(
+        deafener.client.self_deaf_status(),
+        SelfDeafStatus::Undeafening
+    );
+    until(&mut deafener, "the server to confirm the undeafen", |s| {
+        (!s.current_user()?.self_deaf).then_some(())
+    })
+    .await;
+    assert_eq!(
+        deafener.client.self_deaf_status(),
+        SelfDeafStatus::Undeafened
+    );
 }
 
 /// When we join, Murmur lists deafened users as deafened only, leaving out
