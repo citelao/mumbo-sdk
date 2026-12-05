@@ -10,15 +10,32 @@
 
 use mumbo_sdk::ServerToClientMessage;
 use mumbo_sdk::client::{ConnectionOptions, connect};
+use mumbo_sdk::raw::UserStats;
+
+/// How we describe ourselves to the server.
+const RELEASE: &str = "mumbo-sdk user_stats example";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let stats = our_stats().await?;
+    let release = stats.version.and_then(|v| v.release).unwrap_or_default();
+    println!("The server knows us as {release:?}");
+    println!(
+        "Online for {}s; TCP ping {:.1}ms",
+        stats.onlinesecs.unwrap_or_default(),
+        stats.tcp_ping_avg.unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// Connects and asks the server for our own connection stats.
+async fn our_stats() -> Result<Box<UserStats>, Box<dyn std::error::Error>> {
     let options = ConnectionOptions {
         server: std::env::var("MUMBLE_SERVER").unwrap_or("localhost".into()),
         port: Some(std::env::var("MUMBLE_PORT").map_or(Ok(64738), |p| p.parse())?),
         password: Some(std::env::var("MUMBLE_PASSWORD").unwrap_or("test".into())),
         username: Some(format!("user-stats-example-{}", std::process::id())),
-        client_release: Some("mumbo-sdk user_stats example".into()),
+        client_release: Some(RELEASE.into()),
     };
     let mut connection = connect(options).await?;
     let me = connection
@@ -39,23 +56,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let release = stats.version.and_then(|v| v.release).unwrap_or_default();
-    println!("The server knows us as {release:?}");
-    println!(
-        "Online for {}s; TCP ping {:.1}ms",
-        stats.onlinesecs.unwrap_or_default(),
-        stats.tcp_ping_avg.unwrap_or_default()
-    );
-
     connection.client.disconnect();
-    Ok(())
+    Ok(stats)
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
+    #[tokio::test]
     #[ignore = "needs a live Mumble server; see CONTRIBUTING.md"]
-    fn runs_against_a_live_server() {
-        super::main().unwrap();
+    async fn the_server_reports_our_release() {
+        let stats = super::our_stats().await.unwrap();
+        assert!(stats.onlinesecs.is_some(), "{stats:?}");
+        let release = stats.version.and_then(|v| v.release);
+        assert_eq!(release.as_deref(), Some(super::RELEASE));
     }
 }
