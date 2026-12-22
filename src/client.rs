@@ -787,6 +787,18 @@ impl MumbleClient {
         }
     }
 
+    /// Asks the server to kick `session`. Only works with the server's kick
+    /// permission, e.g. as an admin; otherwise the server denies it.
+    pub fn kick(&self, session: u32, reason: Option<String>) -> Result<(), MumbleConnectionError> {
+        self.send(crate::ClientToServerMessage::UserRemove(
+            crate::raw::UserRemove {
+                session,
+                reason,
+                ..Default::default()
+            },
+        ))
+    }
+
     fn send(&self, message: crate::ClientToServerMessage) -> Result<(), MumbleConnectionError> {
         self.outgoing
             .send(message)
@@ -1287,7 +1299,7 @@ mod tests {
         // The connection carries on.
         let event = next_event(&mut connection).await;
         assert!(
-            matches!(event, Some(MumbleEvent::UsersChanged)),
+            matches!(event, Some(MumbleEvent::UserJoined { .. })),
             "{event:?}"
         );
     }
@@ -1315,7 +1327,7 @@ mod tests {
 
         let event = next_event(&mut connection).await;
         assert!(
-            matches!(event, Some(MumbleEvent::UsersChanged)),
+            matches!(event, Some(MumbleEvent::UserJoined { .. })),
             "{event:?}"
         );
     }

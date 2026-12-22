@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Error};
 
 use chrono::{DateTime, Utc};
@@ -130,11 +130,44 @@ pub enum ConnectionStatus {
     Failed,
 }
 
+/// How a user was removed from the server, when they didn't leave themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Removal {
+    /// The session of whoever kicked or banned them. `None` if the server did
+    /// it, e.g. through its admin interface.
+    pub actor: Option<u32>,
+    /// The reason for the removal, if any. Clients differ in how they send no
+    /// reason, so this may be `None` or `Some("")`.
+    pub reason: Option<String>,
+    pub banned: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub enum MumbleEvent {
     // TODO: more granular events are probably useful, but let's start with this.
     ServerConfigChanged,
+    /// A user's state changed, e.g. they moved channel, muted or started speaking.
+    /// Joins and leaves are reported as [`MumbleEvent::UserJoined`] and
+    /// [`MumbleEvent::UserLeft`] instead.
+    /// Users listed during the handshake were already on the server, so they
+    /// are reported here too, not as having joined.
+    ///
+    /// TODO: include changed user info. Right now, we may fire amortized events.
     UsersChanged,
+    /// Someone connected to the server after we did.
+    UserJoined {
+        user: User,
+    },
+    /// Someone disconnected from the server, or was kicked or banned.
+    ///
+    /// Also sent for us (`user.is_me`) when we are kicked or banned, just
+    /// before [`MumbleEvent::Disconnected`].
+    UserLeft {
+        /// Their last known state; they are no longer in `MumbleState::users`.
+        user: User,
+        /// `None` if they disconnected themselves.
+        removal: Option<Removal>,
+    },
     ChannelsChanged,
     ChatMessage,
     /// The server sent a message we couldn't apply.
@@ -168,6 +201,11 @@ pub struct MumbleState {
     pub current_user_session: Option<u32>,
 
     pub chat_messages: Vec<TextMessage>,
+
+    /// Track disconnecting users; Murmur sends 2 `UserRemove` messages for
+    /// kicked/banned users, and we don't want to double-fire `UserLeft`.
+    #[serde(skip)]
+    removed_awaiting_disconnect: BTreeSet<u32>,
 }
 
 impl MumbleState {
@@ -307,6 +345,11 @@ impl MumbleState {
                 }
 
                 let current_user_session = self.current_user_session;
+                // Users listed during the handshake were already here, and we
+                // don't join ourselves.
+                let is_newly_joined = !self.users.contains_key(&session)
+                    && self.connection_status == ConnectionStatus::Connected
+                    && current_user_session != Some(session);
                 let user = self.users.entry(session).or_insert_with(|| User {
                     session,
                     // ServerSync can (in theory) precede our own UserState.
@@ -337,22 +380,46 @@ impl MumbleState {
                     user.is_speaking = false;
                 }
                 log::info!("Updated user: {} (session: {})", user.name, user.session);
-                return Ok(Some(MumbleEvent::UsersChanged));
+                return Ok(Some(if is_newly_joined {
+                    MumbleEvent::UserJoined { user: user.clone() }
+                } else {
+                    MumbleEvent::UsersChanged
+                }));
             }
             crate::ServerToClientMessage::UserRemove(m) => {
-                let removed = self.users.remove(&m.session);
-                if let Some(removed) = removed {
-                    log::info!(
-                        "Removed user: {} (session: {}) for reason: {:?} (ban: {:?})",
-                        removed.name,
-                        removed.session,
-                        m.reason,
-                        m.ban
-                    );
-                    return Ok(Some(MumbleEvent::UsersChanged));
-                } else {
+                let Some(removed) = self.users.remove(&m.session) else {
+                    // Murmur announces a kick or ban, then announces the user's
+                    // disconnect too, as it does for every user who leaves:
+                    // https://github.com/mumble-voip/mumble/blob/v1.5.915/src/murmur/Messages.cpp#L1226
+                    // https://github.com/mumble-voip/mumble/blob/v1.5.915/src/murmur/Server.cpp#L1656
+                    if self.removed_awaiting_disconnect.remove(&m.session) {
+                        return Ok(None);
+                    }
                     return Err(Error::new(io::ErrorKind::InvalidData, "User not found"));
+                };
+                log::info!(
+                    "Removed user: {} (session: {}) for reason: {:?} (ban: {:?})",
+                    removed.name,
+                    removed.session,
+                    m.reason,
+                    m.ban
+                );
+
+                // Removal information for kicked/banned users. Murmur leaves
+                // all of these fields out when users disconnect themselves.
+                let removal =
+                    (m.actor.is_some() || m.reason.is_some() || m.ban.is_some()).then(|| Removal {
+                        actor: m.actor,
+                        reason: m.reason,
+                        banned: m.ban.unwrap_or(false),
+                    });
+                if removal.is_some() {
+                    self.removed_awaiting_disconnect.insert(m.session);
                 }
+                return Ok(Some(MumbleEvent::UserLeft {
+                    user: removed,
+                    removal,
+                }));
             }
             crate::ServerToClientMessage::UdpTunnel(crate::ServerToClientUdpMessage::Audio(m)) => {
                 return Ok(self.set_speaking(m.sender_session, !m.is_terminator));
@@ -575,28 +642,156 @@ mod tests {
         assert!(event.is_none(), "{event:?}");
     }
 
+    /// What Murmur sends when `session` disconnects, whether they left
+    /// themselves or were just kicked (see `kick`). Not itself a kick.
+    fn user_remove(session: u32) -> crate::ServerToClientMessage {
+        crate::ServerToClientMessage::UserRemove(crate::raw::UserRemove {
+            session,
+            ..Default::default()
+        })
+    }
+
     #[test]
-    fn user_joins_updates_and_leaves_are_reported() {
+    fn users_listed_in_the_handshake_have_not_joined() {
         let mut state = MumbleState::default();
 
-        let joined = state.apply(user_state(1, "Alice")).unwrap();
-        let renamed = state.apply(user_state(1, "Alice Cooper")).unwrap();
-        let left = state
-            .apply(crate::ServerToClientMessage::UserRemove(
-                crate::raw::UserRemove {
-                    session: 1,
-                    ..Default::default()
-                },
-            ))
-            .unwrap();
+        let listed = state.apply(user_state(1, "Alice")).unwrap();
 
-        for event in [joined, renamed, left] {
-            assert!(
-                matches!(event, Some(MumbleEvent::UsersChanged)),
-                "{event:?}"
-            );
-        }
+        assert!(
+            matches!(listed, Some(MumbleEvent::UsersChanged)),
+            "{listed:?}"
+        );
+    }
+
+    #[test]
+    fn new_users_after_the_handshake_have_joined() {
+        let mut state = MumbleState::default();
+        state.apply(server_sync(Some(1))).unwrap();
+
+        let joined = state.apply(user_state(2, "Bob")).unwrap();
+
+        assert!(
+            matches!(&joined, Some(MumbleEvent::UserJoined { user }) if user.name == "Bob"),
+            "{joined:?}"
+        );
+    }
+
+    #[test]
+    fn the_current_user_arriving_after_the_server_sync_has_not_joined() {
+        let mut state = MumbleState::default();
+        state.apply(server_sync(Some(1))).unwrap();
+
+        let event = state.apply(user_state(1, "me")).unwrap();
+
+        assert!(
+            matches!(event, Some(MumbleEvent::UsersChanged)),
+            "{event:?}"
+        );
+    }
+
+    #[test]
+    fn updates_to_known_users_are_changes_not_joins() {
+        let mut state = MumbleState::default();
+        state.apply(user_state(1, "Alice")).unwrap();
+        state.apply(server_sync(None)).unwrap();
+
+        let renamed = state.apply(user_state(1, "Alice Cooper")).unwrap();
+
+        assert!(
+            matches!(renamed, Some(MumbleEvent::UsersChanged)),
+            "{renamed:?}"
+        );
+    }
+
+    #[test]
+    fn users_who_leave_are_reported_with_their_last_state() {
+        let mut state = MumbleState::default();
+        state.apply(user_state(1, "Alice")).unwrap();
+        state.apply(server_sync(None)).unwrap();
+
+        let left = state.apply(user_remove(1)).unwrap();
+
+        assert!(
+            matches!(
+                &left,
+                Some(MumbleEvent::UserLeft { user, removal: None }) if user.name == "Alice"
+            ),
+            "{left:?}"
+        );
         assert!(state.users().is_empty());
+    }
+
+    /// What Murmur sends first when an admin kicks `session`; `user_remove`
+    /// follows once their connection closes.
+    fn kick(session: u32, actor: u32, reason: Option<&str>) -> crate::ServerToClientMessage {
+        crate::ServerToClientMessage::UserRemove(crate::raw::UserRemove {
+            session,
+            actor: Some(actor),
+            reason: reason.map(str::to_string),
+            ban: None,
+        })
+    }
+
+    #[test]
+    fn kicked_users_are_reported_with_who_kicked_them_and_why() {
+        let mut state = MumbleState::default();
+        state.apply(user_state(1, "Alice")).unwrap();
+        state.apply(user_state(2, "Admin")).unwrap();
+
+        let left = state.apply(kick(1, 2, Some("go away"))).unwrap();
+
+        let Some(MumbleEvent::UserLeft {
+            removal: Some(removal),
+            ..
+        }) = left
+        else {
+            panic!("{left:?}");
+        };
+        assert_eq!(
+            removal,
+            Removal {
+                actor: Some(2),
+                reason: Some("go away".to_string()),
+                banned: false,
+            }
+        );
+    }
+
+    #[test]
+    fn an_empty_kick_reason_is_kept_as_sent() {
+        let mut state = MumbleState::default();
+        state.apply(user_state(1, "Alice")).unwrap();
+
+        let left = state.apply(kick(1, 2, Some(""))).unwrap();
+
+        assert!(
+            matches!(
+                &left,
+                Some(MumbleEvent::UserLeft {
+                    removal: Some(Removal { reason: Some(reason), .. }),
+                    ..
+                }) if reason.is_empty()
+            ),
+            "{left:?}"
+        );
+    }
+
+    #[test]
+    fn the_second_remove_murmur_sends_after_a_kick_is_ignored() {
+        let mut state = MumbleState::default();
+        state.apply(user_state(1, "Alice")).unwrap();
+        state.apply(kick(1, 2, None)).unwrap();
+
+        let event = state.apply(user_remove(1)).unwrap();
+
+        assert!(event.is_none(), "{event:?}");
+    }
+
+    #[test]
+    fn removing_an_unknown_user_is_an_error() {
+        let mut state = MumbleState::default();
+
+        assert!(state.apply(user_remove(1)).is_err());
     }
 
     #[test]
