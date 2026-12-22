@@ -230,6 +230,7 @@ pub enum ClientToServerMessage {
     Ping(raw::Ping),
     TextMessage(raw::TextMessage),
     UserState(Box<raw::UserState>),
+    UserRemove(raw::UserRemove),
     CryptSetup(raw::CryptSetup),
 }
 
@@ -258,6 +259,9 @@ impl ClientToServerMessage {
             }
             ClientToServerMessage::UserState(msg) => {
                 Ok((raw::UserState::TYPE_ID, msg.encode_to_vec()))
+            }
+            ClientToServerMessage::UserRemove(msg) => {
+                Ok((raw::UserRemove::TYPE_ID, msg.encode_to_vec()))
             }
             ClientToServerMessage::CryptSetup(msg) => {
                 Ok((raw::CryptSetup::TYPE_ID, msg.encode_to_vec()))

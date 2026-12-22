@@ -13,11 +13,12 @@
 //! - `MUMBLE_SERVER` (default: `localhost`)
 //! - `MUMBLE_PORT` (default `64738`)
 //! - `MUMBLE_PASSWORD` (default: `test`)
+//! - `MUMBLE_SUPERUSER_PASSWORD` (default: `superuser`)
 
 use mumbo_sdk::ServerToClientMessage;
 use mumbo_sdk::client::{Connection, ConnectionOptions, SelfDeafStatus, SelfMuteStatus, connect};
 use mumbo_sdk::raw::permission_denied::DenyType;
-use mumbo_sdk::state::{ConnectionStatus, MumbleState, TextMessage};
+use mumbo_sdk::state::{ConnectionStatus, MumbleEvent, MumbleState, Removal, TextMessage};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -50,6 +51,54 @@ impl Drop for TestConnection {
     }
 }
 
+fn connection_options(username: String, password: String) -> ConnectionOptions {
+    // Defaults match dev/mumble-server/compose.yaml.
+    ConnectionOptions {
+        server: std::env::var("MUMBLE_SERVER").unwrap_or("localhost".into()),
+        port: Some(
+            std::env::var("MUMBLE_PORT")
+                .map(|p| p.parse().expect("MUMBLE_PORT must be a port number"))
+                .unwrap_or(64738),
+        ),
+        password: Some(password),
+        username: Some(username),
+        client_release: None,
+    }
+}
+
+/// Joins as the server's admin, who can kick. There is only one, and joining
+/// again kicks the earlier session, so only one test may use it.
+async fn join_as_admin() -> TestConnection {
+    let password = std::env::var("MUMBLE_SUPERUSER_PASSWORD").unwrap_or("superuser".into());
+    TestConnection(
+        connect(connection_options("SuperUser".into(), password))
+            .await
+            .unwrap_or_else(|e| panic!("SuperUser couldn't connect: {e}")),
+    )
+}
+
+/// Waits for an event matching `check`.
+async fn until_event<T>(
+    connection: &mut Connection,
+    waiting_for: &str,
+    mut check: impl FnMut(MumbleEvent) -> Option<T>,
+) -> T {
+    let found = timeout(TIMEOUT, async {
+        loop {
+            let event = connection
+                .events
+                .recv()
+                .await
+                .expect("the connection closed");
+            if let Some(found) = check(event) {
+                return found;
+            }
+        }
+    })
+    .await;
+    found.unwrap_or_else(|_| panic!("timed out waiting for {waiting_for}"))
+}
+
 /// Joins the server as a new user. `role` only makes the name readable in the
 /// server's logs.
 async fn join(role: &str) -> TestConnection {
@@ -60,18 +109,8 @@ async fn join(role: &str) -> TestConnection {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
-    // Defaults match dev/mumble-server/compose.yaml.
-    let options = ConnectionOptions {
-        server: std::env::var("MUMBLE_SERVER").unwrap_or("localhost".into()),
-        port: Some(
-            std::env::var("MUMBLE_PORT")
-                .map(|p| p.parse().expect("MUMBLE_PORT must be a port number"))
-                .unwrap_or(64738),
-        ),
-        password: Some(std::env::var("MUMBLE_PASSWORD").unwrap_or("test".into())),
-        username: Some(username.clone()),
-        client_release: None,
-    };
+    let password = std::env::var("MUMBLE_PASSWORD").unwrap_or("test".into());
+    let options = connection_options(username.clone(), password);
     TestConnection(
         connect(options)
             .await
@@ -186,16 +225,136 @@ async fn users_see_each_other_join_and_leave() {
     let leaver = join("leaver").await;
     let leaver_session = my_session(&leaver);
 
-    until(&mut stayer, "the other user to join", |s| {
-        s.users.get(&leaver_session).map(|_| ())
+    until_event(&mut stayer, "the other user to join", |e| match e {
+        MumbleEvent::UserJoined { user } if user.session == leaver_session => Some(()),
+        _ => None,
     })
     .await;
 
     // Dropping disconnects.
     drop(leaver);
 
-    until(&mut stayer, "the other user to leave", |s| {
-        (!s.users.contains_key(&leaver_session)).then_some(())
+    let removal = until_event(&mut stayer, "the other user to leave", |e| match e {
+        MumbleEvent::UserLeft { user, removal } if user.session == leaver_session => Some(removal),
+        _ => None,
+    })
+    .await;
+    assert_eq!(removal, None, "they left by themselves");
+    assert!(
+        !stayer
+            .client
+            .state()
+            .lock()
+            .unwrap()
+            .users
+            .contains_key(&leaver_session)
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs a live Mumble server; see the top of this file"]
+async fn users_already_on_the_server_have_not_joined() {
+    let earlier = join("earlier").await;
+    let earlier_session = my_session(&earlier);
+    let mut later = join("later").await;
+
+    assert!(
+        later
+            .client
+            .state()
+            .lock()
+            .unwrap()
+            .users
+            .contains_key(&earlier_session),
+        "the earlier user was listed in the handshake"
+    );
+
+    // Something to wait for that comes after the handshake.
+    let text = unique_text("after the handshake");
+    earlier
+        .client
+        .send_channel_message(text.clone(), Some(0))
+        .unwrap();
+    let state = later.client.state();
+    until_event(&mut later, "the message", |e| match e {
+        MumbleEvent::UserJoined { user } if user.session == earlier_session => {
+            panic!("{user:?} was already here")
+        }
+        MumbleEvent::ChatMessage => {
+            received(&state.lock().unwrap(), earlier_session, &text).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+}
+
+/// Kicks `victim` as `admin` and returns how `watcher` saw them removed.
+async fn kick_and_watch(
+    admin: &TestConnection,
+    watcher: &mut TestConnection,
+    victim: &TestConnection,
+    reason: Option<&str>,
+) -> Option<Removal> {
+    let victim_session = my_session(victim);
+    admin
+        .client
+        .kick(victim_session, reason.map(str::to_string))
+        .unwrap();
+    let removal = until_event(watcher, "the kicked user to leave", |e| match e {
+        MumbleEvent::UserLeft { user, removal } if user.session == victim_session => Some(removal),
+        _ => None,
+    })
+    .await;
+    // Murmur removes a kicked user a second time once their connection closes.
+    until_message(watcher, "the second removal", |m| match m {
+        ServerToClientMessage::UserRemove(m)
+            if m.session == victim_session && m.actor.is_none() =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    removal
+}
+
+// The only test that may use `join_as_admin`.
+#[tokio::test]
+#[ignore = "needs a live Mumble server; see the top of this file"]
+async fn kicked_users_are_reported_to_others() {
+    let admin = join_as_admin().await;
+    let admin_session = my_session(&admin);
+    let mut watcher = join("kick-watcher").await;
+
+    let victim = join("kicked-with-reason").await;
+    let removal = kick_and_watch(&admin, &mut watcher, &victim, Some("go away")).await;
+    assert_eq!(
+        removal,
+        Some(Removal {
+            actor: Some(admin_session),
+            reason: Some("go away".into()),
+            banned: false,
+        })
+    );
+
+    let victim = join("kicked-without-reason").await;
+    let removal = kick_and_watch(&admin, &mut watcher, &victim, None).await;
+    assert_eq!(
+        removal,
+        Some(Removal {
+            actor: Some(admin_session),
+            reason: None,
+            banned: false,
+        })
+    );
+
+    // The second removals have arrived, but are expected, so aren't errors.
+    let text = unique_text("after the kicks");
+    admin.client.send_channel_message(text, Some(0)).unwrap();
+    until_event(&mut watcher, "the message after the kicks", |e| match e {
+        MumbleEvent::MessageError { reason } => panic!("{reason}"),
+        MumbleEvent::ChatMessage => Some(()),
+        _ => None,
     })
     .await;
 }
