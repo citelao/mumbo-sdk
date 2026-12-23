@@ -87,6 +87,20 @@ impl ReplayWindow {
         }
     }
 
+    /// The peer says the last nonce it used is `last_sent`. Raises the top to it and returns
+    /// how many nonces that skipped, none of them received yet.
+    ///
+    /// The top is never lowered: that would let nonces already accepted be accepted again.
+    pub(super) fn resync(&mut self, last_sent: u128) -> u128 {
+        let ahead = last_sent.wrapping_sub(self.top);
+        // The counter wraps, so the further half of the nonce space counts as behind.
+        if ahead > u128::MAX / 2 {
+            return 0;
+        }
+        self.advance(ahead);
+        ahead
+    }
+
     /// Moves the top `n` nonces ahead. None of those it passes, the new top included, has
     /// been accepted.
     fn advance(&mut self, n: u128) {
@@ -168,6 +182,32 @@ mod tests {
         assert_eq!(window.nonce_for(0x00), Some(0));
         assert_eq!(window.accept(0), Arrival::Ahead { skipped: 0 });
         assert_eq!(window.nonce_for(0xff), None, "one behind, across the wrap");
+    }
+
+    #[test]
+    fn a_resync_at_or_behind_the_top_changes_nothing() {
+        let mut window = ReplayWindow::new(100);
+        window.accept(110);
+        window.accept(105);
+        // The top, an accepted nonce, an open one, the last the window covers, and one below it.
+        for last_sent in [110, 105, 104, 47, 46] {
+            assert_eq!(window.resync(last_sent), 0);
+            assert_eq!(window.top(), 110);
+            assert_eq!(window.nonce_for(105), None, "accepted stays accepted");
+            assert_eq!(window.nonce_for(104), Some(104), "open stays open");
+        }
+    }
+
+    #[test]
+    fn a_resync_ahead_shifts_the_window() {
+        let mut window = ReplayWindow::new(100);
+        window.accept(101);
+        window.accept(103);
+        assert_eq!(window.resync(106), 3);
+        assert_eq!(window.top(), 106);
+        assert_eq!(window.nonce_for(106), Some(106), "not yet received");
+        assert_eq!(window.nonce_for(102), Some(102), "still open");
+        assert_eq!(window.nonce_for(103), None, "still accepted");
     }
 
     /// Checked against a model: the set of every nonce accepted.
