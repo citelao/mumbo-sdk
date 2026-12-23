@@ -19,8 +19,6 @@
 //!
 //! Nothing on the wire depends on the anti-replay behavior; it is local to the receiver.
 
-#![allow(dead_code)] // Nothing uses the window until CryptState does.
-
 /// Nonces the window covers: the top and the 63 below it.
 pub(super) const WINDOW: u32 = u64::BITS;
 

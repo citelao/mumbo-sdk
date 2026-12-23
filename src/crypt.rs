@@ -21,19 +21,21 @@
 //! An encrypted packet is `[iv byte][3-byte tag][ciphertext]`: only the low
 //! byte of the 16-byte nonce is sent, and the receiver reconstructs the rest,
 //! which lets it detect lost, late, and replayed packets.
+//!
+//! Nonce reconstruction and the replay check were not ported from upstream.
+//! Instead we use a simpler and more robust sliding window in [`replay`].
 
 use aes::Aes128;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 
 mod replay;
 
+use replay::{Arrival, ReplayWindow};
+
 const BLOCK: usize = 16;
 
 /// Bytes an encrypted packet adds in front of the plaintext.
 pub const HEADER_LEN: usize = 4;
-
-/// How far back (in packets) a late packet is still accepted.
-const LATE_WINDOW: i32 = 30;
 
 type Block = [u8; BLOCK];
 
@@ -50,8 +52,8 @@ pub struct CryptStats {
 pub enum DecryptError {
     #[error("packet too short")]
     TooShort,
-    #[error("packet is a replay or too far out of order")]
-    Rejected,
+    #[error("packet was already received")]
+    Replayed,
     #[error("authentication failed")]
     BadTag,
 }
@@ -64,9 +66,8 @@ pub struct EncryptError;
 pub struct CryptState {
     cipher: Aes128,
     encrypt_iv: Block,
-    decrypt_iv: Block,
-    /// For each low IV byte, the second IV byte last seen with it: rejects replays.
-    decrypt_history: [u8; 256],
+    /// Tracks which server nonces have been accepted.
+    window: ReplayWindow,
     pub stats: CryptStats,
 }
 
@@ -86,8 +87,7 @@ impl CryptState {
         Some(Self {
             cipher: Aes128::new(GenericArray::from_slice(&key)),
             encrypt_iv: encrypt_iv.try_into().ok()?,
-            decrypt_iv: decrypt_iv.try_into().ok()?,
-            decrypt_history: [0; 256],
+            window: ReplayWindow::new(u128::from_le_bytes(decrypt_iv.try_into().ok()?)),
             stats: CryptStats::default(),
         })
     }
@@ -96,21 +96,24 @@ impl CryptState {
         &self.encrypt_iv
     }
 
+    /// The highest nonce accepted from the server, or the one it was last told.
     #[cfg(test)]
-    pub fn decrypt_iv(&self) -> &[u8; BLOCK] {
-        &self.decrypt_iv
+    pub fn decrypt_iv(&self) -> Block {
+        self.window.top().to_le_bytes()
     }
 
-    /// Applies a nonce resync from the server (a `CryptSetup` with only `server_nonce`).
+    /// Applies a nonce resync from the server (a `CryptSetup` with only `server_nonce`):
+    /// the nonce of the last packet it sent. Packets the server sent that we now know we
+    /// have not received count as lost. A nonce behind the last one accepted is ignored.
     pub fn set_decrypt_iv(&mut self, iv: &[u8]) -> bool {
-        match iv.try_into() {
-            Ok(iv) => {
-                self.decrypt_iv = iv;
-                self.stats.resync += 1;
-                true
-            }
-            Err(_) => false,
-        }
+        let Ok(iv) = Block::try_from(iv) else {
+            return false;
+        };
+        let skipped = self.window.resync(u128::from_le_bytes(iv));
+        let skipped = u32::try_from(skipped).unwrap_or(u32::MAX);
+        self.stats.lost = self.stats.lost.saturating_add(skipped);
+        self.stats.resync += 1;
+        true
     }
 
     /// Encrypts `plain` into `out`, which must hold `plain.len() + HEADER_LEN` bytes.
@@ -136,75 +139,28 @@ impl CryptState {
         }
         assert_eq!(out.len(), packet.len() - HEADER_LEN, "output buffer size");
 
-        // Work on a copy, so that failing leaves `self.decrypt_iv` untouched.
-        let mut iv = self.decrypt_iv;
-        let iv_byte = packet[0];
-        let current = iv[0];
-        let mut lost: i32 = 0;
-        let mut late = false;
+        // Reconstruct the best guess of the nonce. A known replay is immediately rejected, and
+        // an incorrectly reconstructed nonce will fail the tag check during decryption.
+        let Some(nonce) = self.window.nonce_for(packet[0]) else {
+            return Err(DecryptError::Replayed);
+        };
 
-        if current.wrapping_add(1) == iv_byte {
-            // In order, as expected.
-            if iv_byte > current {
-                iv[0] = iv_byte;
-            } else if iv_byte < current {
-                iv[0] = iv_byte;
-                increment(&mut iv[1..]);
-            } else {
-                return Err(DecryptError::Rejected);
-            }
-        } else {
-            // Out of order, or a repeat.
-            let mut diff = i32::from(iv_byte) - i32::from(current);
-            if diff > 128 {
-                diff -= 256;
-            } else if diff < -128 {
-                diff += 256;
-            }
-
-            if iv_byte < current && diff > -LATE_WINDOW && diff < 0 {
-                // Late, without wraparound.
-                late = true;
-                lost = -1;
-                iv[0] = iv_byte;
-            } else if iv_byte > current && diff > -LATE_WINDOW && diff < 0 {
-                // Late, from before the low byte wrapped (last was 0x02, here comes 0xff).
-                late = true;
-                lost = -1;
-                iv[0] = iv_byte;
-                decrement(&mut iv[1..]);
-            } else if iv_byte > current && diff > 0 {
-                // Lost a few packets.
-                lost = i32::from(iv_byte) - i32::from(current) - 1;
-                iv[0] = iv_byte;
-            } else if iv_byte < current && diff > 0 {
-                // Lost a few packets, and the low byte wrapped.
-                lost = 256 - i32::from(current) + i32::from(iv_byte) - 1;
-                iv[0] = iv_byte;
-                increment(&mut iv[1..]);
-            } else {
-                return Err(DecryptError::Rejected);
-            }
-
-            if self.decrypt_history[usize::from(iv[0])] == iv[1] {
-                return Err(DecryptError::Rejected);
-            }
-        }
-
-        let (tag, ok) = self.ocb_decrypt(&packet[HEADER_LEN..], out, &iv);
+        let (tag, ok) = self.ocb_decrypt(&packet[HEADER_LEN..], out, &nonce.to_le_bytes());
         if !ok || tag[..3] != packet[1..4] {
             return Err(DecryptError::BadTag);
         }
 
-        self.decrypt_history[usize::from(iv[0])] = iv[1];
-        // A late packet's IV is behind ours, so only an advance is kept.
-        if !late {
-            self.decrypt_iv = iv;
-        }
-
+        // Only an authenticated packet updates the replay window.
         self.stats.good += 1;
-        apply_signed(&mut self.stats.late, i32::from(late));
-        apply_signed(&mut self.stats.lost, lost);
+        match self.window.accept(nonce) {
+            Arrival::Ahead { skipped } => {
+                self.stats.lost = self.stats.lost.saturating_add(skipped.into());
+            }
+            Arrival::Late => {
+                self.stats.late += 1;
+                self.stats.lost = self.stats.lost.saturating_sub(1);
+            }
+        }
         Ok(())
     }
 
@@ -337,27 +293,6 @@ fn increment(bytes: &mut [u8]) {
     }
 }
 
-/// Little-endian decrement with borrow.
-fn decrement(bytes: &mut [u8]) {
-    for b in bytes {
-        let was = *b;
-        *b = was.wrapping_sub(1);
-        if was != 0 {
-            break;
-        }
-    }
-}
-
-/// Adds a signed delta to an unsigned counter the way Mumble does: decrements
-/// only apply while the counter is strictly larger than them.
-fn apply_signed(counter: &mut u32, delta: i32) {
-    if delta > 0 {
-        *counter = counter.saturating_add(delta.unsigned_abs());
-    } else if i64::from(*counter) > i64::from(delta.unsigned_abs()) {
-        *counter -= delta.unsigned_abs();
-    }
-}
-
 fn xor(a: &Block, b: &Block) -> Block {
     std::array::from_fn(|i| a[i] ^ b[i])
 }
@@ -382,7 +317,9 @@ fn s3(block: &mut Block) {
 
 #[cfg(test)]
 mod tests {
-    //! Ported from Mumble's src/tests/TestCrypt/TestCrypt.cpp.
+    //! `test_vectors`, `auth_crypt_round_trips_every_length`, `xex_star_attack_is_prevented`,
+    //! `tampering_is_detected` and `iv_recovery` are ported from Mumble's
+    //! src/tests/TestCrypt/TestCrypt.cpp. The tests of the replay window are this crate's own.
     use super::*;
 
     const RAW_KEY: Block = [
@@ -539,7 +476,7 @@ mod tests {
             assert!(decrypt(&mut dec, &crypted).is_ok());
             assert_eq!(dec.stats.lost, 14);
         }
-        assert_eq!(enc.encrypt_iv(), dec.decrypt_iv());
+        assert_eq!(*enc.encrypt_iv(), dec.decrypt_iv());
 
         // Wrapped too far.
         for _ in 0..257 {
@@ -554,32 +491,81 @@ mod tests {
         assert!(decrypt(&mut dec, &crypted).is_ok());
     }
 
+    /// Upstream's table refuses the first packet after a loss as a replay, and every one after
+    /// it, when the second nonce byte is zero.
     #[test]
-    fn reverse_recovery() {
+    fn loss_does_not_stall_a_stream_whose_second_nonce_byte_is_zero() {
+        let mut iv = [0x55; BLOCK];
+        iv[1] = 0;
+        let mut enc = CryptState::new(&RAW_KEY, &iv, &[0; BLOCK]).unwrap();
+        let mut dec = CryptState::new(&RAW_KEY, &[0; BLOCK], &iv).unwrap();
+
+        assert!(decrypt(&mut dec, &encrypt(&mut enc, SECRET)).is_ok());
+        encrypt(&mut enc, SECRET); // Lost.
+        assert!(decrypt(&mut dec, &encrypt(&mut enc, SECRET)).is_ok());
+        assert_eq!(dec.stats.lost, 1);
+    }
+
+    #[test]
+    fn late_packets_are_accepted_once_up_to_63_behind() {
         let (mut enc, mut dec) = pair();
+        let crypted: Vec<_> = (0..65).map(|_| encrypt(&mut enc, SECRET)).collect();
 
-        // Out-of-order recovery up to 30 packets back, but not beyond.
-        let crypted: Vec<_> = (0..128).map(|_| encrypt(&mut enc, SECRET)).collect();
-        let mut i = 0;
-        while i < 30 {
-            assert!(decrypt(&mut dec, &crypted[127 - i]).is_ok(), "packet {i}");
-            i += 1;
-        }
-        while i < 128 {
-            assert!(decrypt(&mut dec, &crypted[127 - i]).is_err(), "packet {i}");
-            i += 1;
-        }
-        for i in 0..30 {
-            assert!(decrypt(&mut dec, &crypted[127 - i]).is_err(), "replay {i}");
-        }
+        assert!(decrypt(&mut dec, &crypted[64]).is_ok());
+        assert!(decrypt(&mut dec, &crypted[1]).is_ok(), "63 behind");
+        assert_eq!(decrypt(&mut dec, &crypted[1]), Err(DecryptError::Replayed));
+        // 64 behind reads as 192 ahead, and fails its tag.
+        assert_eq!(decrypt(&mut dec, &crypted[0]), Err(DecryptError::BadTag));
+        assert_eq!((dec.stats.late, dec.stats.lost), (1, 63));
+    }
 
-        // Extensive replay test.
-        let crypted: Vec<_> = (0..512).map(|_| encrypt(&mut enc, SECRET)).collect();
+    #[test]
+    fn packets_are_accepted_up_to_192_ahead() {
+        let (mut enc, mut dec) = pair();
+        let crypted: Vec<_> = (0..193).map(|_| encrypt(&mut enc, SECRET)).collect();
+
+        // 193 ahead has the low byte of 63 behind, which starts out refused.
+        assert_eq!(
+            decrypt(&mut dec, &crypted[192]),
+            Err(DecryptError::Replayed)
+        );
+        assert!(decrypt(&mut dec, &crypted[191]).is_ok(), "192 ahead");
+        assert_eq!(dec.stats.lost, 191);
+    }
+
+    #[test]
+    fn a_resync_ahead_recovers_a_stream_past_the_reach() {
+        let (mut enc, mut dec) = pair();
+        let crypted: Vec<_> = (0..400).map(|_| encrypt(&mut enc, SECRET)).collect();
+        assert_eq!(decrypt(&mut dec, &crypted[399]), Err(DecryptError::BadTag));
+
+        assert!(dec.set_decrypt_iv(enc.encrypt_iv()));
+        assert_eq!(dec.stats.lost, 400);
+        assert!(
+            decrypt(&mut dec, &crypted[399]).is_ok(),
+            "sent before the resync"
+        );
+        assert!(decrypt(&mut dec, &encrypt(&mut enc, SECRET)).is_ok());
+    }
+
+    /// A resync reply can arrive after packets the server sent later than it.
+    #[test]
+    fn a_stale_resync_does_not_reopen_accepted_nonces() {
+        let (mut enc, mut dec) = pair();
+        let stale = *enc.encrypt_iv();
+        let crypted: Vec<_> = (0..65).map(|_| encrypt(&mut enc, SECRET)).collect();
         for packet in &crypted {
             assert!(decrypt(&mut dec, packet).is_ok());
         }
-        for packet in &crypted {
-            assert!(decrypt(&mut dec, packet).is_err());
-        }
+
+        assert!(dec.set_decrypt_iv(&stale));
+        assert_eq!(decrypt(&mut dec, &crypted[64]), Err(DecryptError::Replayed));
+    }
+
+    #[test]
+    fn a_resync_to_a_nonsense_nonce_saturates_lost() {
+        let (_, mut dec) = pair();
+        assert!(dec.set_decrypt_iv(&[0xAA; BLOCK]));
+        assert_eq!(dec.stats.lost, u32::MAX);
     }
 }
