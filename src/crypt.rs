@@ -25,6 +25,8 @@
 use aes::Aes128;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 
+mod replay;
+
 const BLOCK: usize = 16;
 
 /// Bytes an encrypted packet adds in front of the plaintext.
