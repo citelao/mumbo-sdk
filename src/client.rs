@@ -1386,37 +1386,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_kick_is_reported_even_if_we_write_as_the_server_hangs_up() {
-        // Enough rounds to see both orders.
-        for round in 0..30 {
-            let (mut connection, mut server) = connected().await;
-            drain_events(&mut connection);
+    async fn the_servers_last_messages_are_read_even_if_we_write_as_it_hangs_up() {
+        let (mut connection, mut server) = connected().await;
 
-            server
-                .send(raw::UserRemove {
-                    session: 2,
-                    actor: Some(1),
-                    reason: Some("Bye".to_string()),
-                    ban: None,
-                })
-                .await;
-            drop(server);
-            connection.client.set_self_mute(true).unwrap();
-
-            let mut kicked = false;
-            let reason = loop {
-                match next_event(&mut connection).await {
-                    Some(MumbleEvent::UserLeft { user, removal }) => {
-                        kicked = user.is_me && removal.is_some();
-                    }
-                    Some(MumbleEvent::Disconnected { reason }) => break reason,
-                    Some(_) => {}
-                    None => panic!("events ended without a Disconnected"),
-                }
-            };
-            assert!(kicked, "round {round}: the kick was not reported");
-            assert_eq!(reason, None, "round {round}");
+        // Without `biased`, each message has an even chance of losing to the failed write.
+        for _ in 0..32 {
+            server.send(raw::Ping::default()).await;
         }
+        drop(server);
+        connection.client.set_self_mute(true).unwrap();
+
+        assert_eq!(disconnect_reason(&mut connection).await, None);
     }
 
     #[tokio::test]
