@@ -442,6 +442,10 @@ async fn run(
     log::info!("Starting client run loop");
     loop {
         tokio::select! {
+            // Poll in order: cancellation, then reads, then writes.
+            // A cancelled client should not read or write messages.
+            // A failed write should not drop unread server messages.
+            biased;
             _ = cancellation_token.cancelled() => {
                 log::info!("Cancellation requested, shutting down client loop");
                 break;
@@ -1377,6 +1381,20 @@ mod tests {
         let (mut connection, server) = connected().await;
 
         drop(server);
+
+        assert_eq!(disconnect_reason(&mut connection).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_servers_last_messages_are_read_even_if_we_write_as_it_hangs_up() {
+        let (mut connection, mut server) = connected().await;
+
+        // Without `biased`, each message has an even chance of losing to the failed write.
+        for _ in 0..32 {
+            server.send(raw::Ping::default()).await;
+        }
+        drop(server);
+        connection.client.set_self_mute(true).unwrap();
 
         assert_eq!(disconnect_reason(&mut connection).await, None);
     }
