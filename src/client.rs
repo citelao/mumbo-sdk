@@ -172,31 +172,27 @@ pub async fn get_server_stats(
     let sent = Instant::now();
     socket.send(&ping_buf).await?;
 
-    let reply = async {
-        let mut buf = [0u8; crate::udp::MAX_DATAGRAM];
-        loop {
-            let len = socket.recv(&mut buf).await?;
-            let [crate::raw_udp::Ping::TYPE_ID, body @ ..] = &buf[..len] else {
-                continue;
-            };
-            let Ok(response) = crate::raw_udp::Ping::decode(body) else {
-                continue;
-            };
-            if response.timestamp != timestamp {
-                continue;
-            }
-            return Ok(ServerStats {
-                round_trip_time: sent.elapsed().as_millis() as u64,
-                server_version_v2: response.server_version_v2,
-                user_count: response.user_count,
-                max_user_count: response.max_user_count,
-                max_bandwidth_per_user: response.max_bandwidth_per_user,
-            });
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), reply)
+    let mut buf = [0u8; crate::udp::MAX_DATAGRAM];
+    let len = tokio::time::timeout(crate::udp::PING_TIMEOUT, socket.recv(&mut buf))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no reply to the ping"))?
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no reply to the ping"))??;
+    let round_trip_time = sent.elapsed().as_millis() as u64;
+
+    let [crate::raw_udp::Ping::TYPE_ID, body @ ..] = &buf[..len] else {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "reply is not a ping").into());
+    };
+    let response = crate::raw_udp::Ping::decode(body)?;
+    if response.timestamp != timestamp {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "reply is to another ping").into());
+    }
+
+    Ok(ServerStats {
+        round_trip_time,
+        server_version_v2: response.server_version_v2,
+        user_count: response.user_count,
+        max_user_count: response.max_user_count,
+        max_bandwidth_per_user: response.max_bandwidth_per_user,
+    })
 }
 
 pub async fn connect(options: ConnectionOptions) -> Result<Connection, MumbleConnectionError> {
@@ -1672,40 +1668,61 @@ mod tests {
         assert_eq!(events.len(), 1, "{events:?}");
     }
 
-    #[tokio::test]
-    async fn server_stats_skip_datagrams_that_are_not_the_reply() {
+    /// Pings a server that answers with whatever `reply` makes of the ping's timestamp.
+    async fn server_stats_from(
+        reply: fn(u64) -> Vec<u8>,
+    ) -> Result<ServerStats, MumbleConnectionError> {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = server.local_addr().unwrap().port();
         tokio::spawn(async move {
             let mut buf = [0; crate::udp::MAX_DATAGRAM];
             let (len, client) = server.recv_from(&mut buf).await.unwrap();
             let timestamp = raw_udp::Ping::decode(&buf[1..len]).unwrap().timestamp;
-            let reply = |kind, user_count| {
-                let mut datagram = vec![kind];
-                let ping = raw_udp::Ping {
-                    timestamp,
-                    user_count,
-                    ..Default::default()
-                };
-                ping.encode(&mut datagram).unwrap();
-                datagram
-            };
-            for datagram in [
-                vec![],                             // Empty.
-                vec![raw_udp::Ping::TYPE_ID, 0xff], // Not a message.
-                reply(raw_udp::Audio::TYPE_ID, 99), // Not a ping.
-                reply(raw_udp::Ping::TYPE_ID, 3),
-            ] {
-                server.send_to(&datagram, client).await.unwrap();
-            }
+            server.send_to(&reply(timestamp), client).await.unwrap();
         });
+        get_server_stats("127.0.0.1".into(), Some(port)).await
+    }
 
-        let stats = tokio::time::timeout(TIMEOUT, get_server_stats("127.0.0.1".into(), Some(port)))
+    fn ping_reply(kind: u8, timestamp: u64) -> Vec<u8> {
+        let mut datagram = vec![kind];
+        let ping = raw_udp::Ping {
+            timestamp,
+            user_count: 3,
+            ..Default::default()
+        };
+        ping.encode(&mut datagram).unwrap();
+        datagram
+    }
+
+    #[tokio::test]
+    async fn server_stats_come_from_the_ping_reply() {
+        let stats = server_stats_from(|t| ping_reply(raw_udp::Ping::TYPE_ID, t))
             .await
-            .unwrap()
             .unwrap();
 
         assert_eq!(stats.user_count, 3);
+    }
+
+    #[tokio::test]
+    async fn server_stats_reject_a_bad_reply() {
+        let bad_replies: [fn(u64) -> Vec<u8>; 3] = [
+            |_| vec![],                                    // Empty.
+            |t| ping_reply(raw_udp::Audio::TYPE_ID, t),    // Not a ping.
+            |t| ping_reply(raw_udp::Ping::TYPE_ID, t + 1), // To another ping.
+        ];
+        for bad_reply in bad_replies {
+            let result = server_stats_from(bad_reply).await;
+            assert!(matches!(
+                result,
+                Err(MumbleConnectionError::IoError(e)) if e.kind() == io::ErrorKind::InvalidData
+            ));
+        }
+
+        let not_a_message = server_stats_from(|_| vec![raw_udp::Ping::TYPE_ID, 0xff]).await;
+        assert!(matches!(
+            not_a_message,
+            Err(MumbleConnectionError::ProstDecodeError(_))
+        ));
     }
 
     #[tokio::test(start_paused = true)]

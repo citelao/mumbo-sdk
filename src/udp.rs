@@ -19,6 +19,8 @@ use crate::{UdpMessageId, raw, raw_udp};
 
 /// How often to ping while UDP works (the official client uses 5 s).
 const PING_INTERVAL: Duration = Duration::from_secs(5);
+/// How long to wait for a ping reply, before considering it lost.
+pub(crate) const PING_TIMEOUT: Duration = PING_INTERVAL;
 /// How often to ping while waiting for UDP to start working, so voice moves
 /// to UDP within about a second of connecting.
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
