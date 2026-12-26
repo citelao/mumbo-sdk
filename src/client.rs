@@ -100,6 +100,10 @@ pub enum MumbleConnectionError {
     #[error("Disconnected from server")]
     Disconnected,
 
+    /// See [`ConnectionOptions::timeout`].
+    #[error("Timed out connecting to server")]
+    TimedOut,
+
     #[error("Prost decode error: {0}")]
     ProstDecodeError(#[from] prost::DecodeError),
 
@@ -124,6 +128,13 @@ pub struct ConnectionOptions {
     /// How we describe ourselves to the server (shown in its user info),
     /// e.g. "blurt 0.1.0".
     pub client_release: Option<String>,
+
+    /// How long to try before failing with [`MumbleConnectionError::TimedOut`].
+    /// Covers everything `connect` does: DNS, TCP, TLS, and the handshake.
+    ///
+    /// Without one, a server that doesn't answer takes as long as the OS allows
+    /// (often minutes), and one that goes quiet mid-handshake never fails.
+    pub timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -196,6 +207,15 @@ pub async fn get_server_stats(
 }
 
 pub async fn connect(options: ConnectionOptions) -> Result<Connection, MumbleConnectionError> {
+    match options.timeout {
+        Some(limit) => tokio::time::timeout(limit, connect_untimed(options))
+            .await
+            .unwrap_or(Err(MumbleConnectionError::TimedOut)),
+        None => connect_untimed(options).await,
+    }
+}
+
+async fn connect_untimed(options: ConnectionOptions) -> Result<Connection, MumbleConnectionError> {
     // Connection process:
     //
     // https://github.com/mumble-voip/mumble/blob/master/docs/dev/network-protocol/establishing_connection.md
@@ -1084,6 +1104,26 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_times_out_when_the_server_never_answers() {
+        // Accepts connections, but never says anything.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connecting = connect(ConnectionOptions {
+            server: "127.0.0.1".to_string(),
+            port: Some(silent.local_addr().unwrap().port()),
+            timeout: Some(Duration::from_millis(50)),
+            ..Default::default()
+        });
+
+        let error = tokio::time::timeout(TIMEOUT, connecting)
+            .await
+            .expect("should give up by itself")
+            .err()
+            .expect("connect should fail");
+
+        assert!(matches!(error, MumbleConnectionError::TimedOut), "{error}");
     }
 
     #[tokio::test]
