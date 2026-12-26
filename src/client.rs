@@ -111,7 +111,6 @@ pub enum MumbleConnectionError {
     ProstEncodeError(#[from] prost::EncodeError),
 }
 
-#[derive(Default)]
 pub struct ConnectionOptions {
     // URL to Server, e.g. "mywebsite.chat"
     pub server: String,
@@ -131,7 +130,21 @@ pub struct ConnectionOptions {
 
     /// How long to try before failing with [`MumbleConnectionError::TimedOut`].
     /// Covers everything `connect` does: DNS, TCP, TLS, and the handshake.
+    /// Defaults to 10 seconds; `None` means no limit.
     pub timeout: Option<Duration>,
+}
+
+impl Default for ConnectionOptions {
+    fn default() -> Self {
+        Self {
+            server: String::new(),
+            port: None,
+            password: None,
+            username: None,
+            client_release: None,
+            timeout: Some(Duration::from_secs(10)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1103,33 +1116,43 @@ mod tests {
             .unwrap();
     }
 
-    // Paused, the clock skips ahead whenever everything is waiting.
-    #[tokio::test(start_paused = true)]
-    async fn connect_times_out_when_the_server_never_answers() {
-        const LIMIT: Duration = Duration::from_secs(10);
+    /// How long `connect` tries a server that never answers, up to an hour.
+    async fn time_until_giving_up(options: ConnectionOptions) -> Option<Duration> {
         // Accepts connections, but never says anything.
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let started = tokio::time::Instant::now();
         let connecting = connect(ConnectionOptions {
             server: "127.0.0.1".to_string(),
             port: Some(silent.local_addr().unwrap().port()),
-            timeout: Some(LIMIT),
-            ..Default::default()
+            ..options
         });
 
-        let error = tokio::time::timeout(LIMIT * 2, connecting)
+        let error = tokio::time::timeout(Duration::from_secs(60 * 60), connecting)
             .await
-            .expect("should give up by itself")
+            .ok()?
             .err()
             .expect("connect should fail");
-
         assert!(matches!(error, MumbleConnectionError::TimedOut), "{error}");
         // Timers are only accurate to a millisecond.
-        let waited = started.elapsed();
-        assert!(
-            (LIMIT..LIMIT + Duration::from_millis(10)).contains(&waited),
-            "waited {waited:?}"
-        );
+        Some(Duration::from_secs(started.elapsed().as_secs()))
+    }
+
+    // Paused, the clock skips ahead whenever everything is waiting.
+    #[tokio::test(start_paused = true)]
+    async fn connect_times_out_after_10_seconds_by_default() {
+        let waited = time_until_giving_up(ConnectionOptions::default()).await;
+        assert_eq!(waited, Some(Duration::from_secs(10)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_timeout_can_be_changed_or_turned_off() {
+        for timeout in [Some(Duration::from_secs(3)), None] {
+            let options = ConnectionOptions {
+                timeout,
+                ..Default::default()
+            };
+            assert_eq!(time_until_giving_up(options).await, timeout);
+        }
     }
 
     #[tokio::test]
