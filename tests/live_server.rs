@@ -771,6 +771,28 @@ async fn muting_mid_burst_stops_listeners_seeing_the_talker_speak() {
     .await;
 }
 
+/// Deafened, we don't hear the end of anyone's burst, so we must stop showing
+/// them as speaking anyway.
+#[tokio::test]
+#[ignore = "needs a live Mumble server; see the top of this file"]
+async fn deafening_mid_burst_stops_showing_the_talker_as_speaking() {
+    let talker = join("talker").await;
+    let mut listener = join("listener").await;
+    let talker_session = my_session(&talker);
+
+    talker.client.send_audio(&fake_opus(0), 0, false).unwrap();
+    until(&mut listener, "the talker to be speaking", |s| {
+        s.users.get(&talker_session)?.is_speaking.then_some(())
+    })
+    .await;
+
+    listener.client.set_self_deaf(true).unwrap();
+    until(&mut listener, "the talker to stop speaking", |s| {
+        (!s.users.get(&talker_session)?.is_speaking).then_some(())
+    })
+    .await;
+}
+
 /// Murmur re-parses messages over `message_length` as XML, to measure them
 /// without their images, and rejects them if that fails. See
 /// `MumbleClient::send_channel_message`.

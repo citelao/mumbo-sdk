@@ -230,6 +230,12 @@ impl MumbleState {
         &self.chat_messages
     }
 
+    /// Whether the server sends us no voice, as far as it has told us.
+    fn are_we_deafened(&self) -> bool {
+        self.current_user()
+            .is_some_and(|me| me.deaf || me.self_deaf)
+    }
+
     /// Records whether `session` is speaking. Only reports actual changes,
     /// since voice packets arrive 50-100 times a second per speaker.
     pub(crate) fn set_speaking(&mut self, session: u32, is_speaking: bool) -> Option<MumbleEvent> {
@@ -380,11 +386,19 @@ impl MumbleState {
                     user.is_speaking = false;
                 }
                 log::info!("Updated user: {} (session: {})", user.name, user.session);
-                return Ok(Some(if is_newly_joined {
+                let event = if is_newly_joined {
                     MumbleEvent::UserJoined { user: user.clone() }
                 } else {
                     MumbleEvent::UsersChanged
-                }));
+                };
+
+                // Likewise, we no longer hear when anyone's burst ends.
+                if self.are_we_deafened() {
+                    for user in self.users.values_mut() {
+                        user.is_speaking = false;
+                    }
+                }
+                return Ok(Some(event));
             }
             crate::ServerToClientMessage::UserRemove(m) => {
                 let Some(removed) = self.users.remove(&m.session) else {
@@ -422,7 +436,9 @@ impl MumbleState {
                 }));
             }
             crate::ServerToClientMessage::UdpTunnel(crate::ServerToClientUdpMessage::Audio(m)) => {
-                return Ok(self.set_speaking(m.sender_session, !m.is_terminator));
+                // Voice sent before the server deafened us can still arrive.
+                let is_speaking = !m.is_terminator && !self.are_we_deafened();
+                return Ok(self.set_speaking(m.sender_session, is_speaking));
             }
 
             // Chat messages
@@ -1523,6 +1539,66 @@ mod tests {
 
             assert!(speaking(&state).is_empty(), "{name}");
         }
+    }
+
+    /// Murmur sends us no voice while we're deafened, including the packets that
+    /// would end others' bursts, so deafening must end them instead.
+    #[test]
+    fn deafening_ourselves_stops_everyone_speaking() {
+        type Deafen = fn(&mut crate::raw::UserState);
+        let deafens: [(&str, Deafen); 2] = [
+            ("self-deafen", |m| m.self_deaf = Some(true)),
+            ("server deafen", |m| m.deaf = Some(true)),
+        ];
+        for (name, deafen) in deafens {
+            let mut state = MumbleState::default();
+            for (session, user) in [(1, "Me"), (2, "Alice"), (3, "Bob")] {
+                state.apply(user_state(session, user)).unwrap();
+            }
+            state.apply(server_sync(Some(1))).unwrap();
+            let mut update = crate::raw::UserState::default();
+            deafen(&mut update);
+
+            // Someone else deafening changes nothing for us.
+            state.apply(voice(2, false)).unwrap();
+            update.session = Some(3);
+            state
+                .apply(crate::ServerToClientMessage::UserState(update.clone()))
+                .unwrap();
+            assert_eq!(speaking(&state), [2], "{name}");
+
+            update.session = Some(1);
+            state
+                .apply(crate::ServerToClientMessage::UserState(update))
+                .unwrap();
+            assert!(speaking(&state).is_empty(), "{name}");
+
+            // Sent before the server deafened us, but arrived after.
+            assert!(state.apply(voice(2, false)).unwrap().is_none(), "{name}");
+            assert!(speaking(&state).is_empty(), "{name}: late voice");
+        }
+    }
+
+    #[test]
+    fn undeafening_shows_who_is_speaking_again() {
+        let mut state = MumbleState::default();
+        state.apply(user_state(1, "Me")).unwrap();
+        state.apply(user_state(2, "Alice")).unwrap();
+        state.apply(server_sync(Some(1))).unwrap();
+        for self_deaf in [true, false] {
+            state
+                .apply(crate::ServerToClientMessage::UserState(
+                    crate::raw::UserState {
+                        session: Some(1),
+                        self_deaf: Some(self_deaf),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+        }
+
+        state.apply(voice(2, false)).unwrap();
+        assert_eq!(speaking(&state), [2]);
     }
 
     /// When we join, Murmur lists deafened users without the mute that
