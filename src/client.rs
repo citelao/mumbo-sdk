@@ -131,9 +131,6 @@ pub struct ConnectionOptions {
 
     /// How long to try before failing with [`MumbleConnectionError::TimedOut`].
     /// Covers everything `connect` does: DNS, TCP, TLS, and the handshake.
-    ///
-    /// Without one, a server that doesn't answer takes as long as the OS allows
-    /// (often minutes), and one that goes quiet mid-handshake never fails.
     pub timeout: Option<Duration>,
 }
 
