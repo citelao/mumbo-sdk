@@ -1103,24 +1103,33 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
+    // Paused, the clock skips ahead whenever everything is waiting.
+    #[tokio::test(start_paused = true)]
     async fn connect_times_out_when_the_server_never_answers() {
+        const LIMIT: Duration = Duration::from_secs(10);
         // Accepts connections, but never says anything.
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let started = tokio::time::Instant::now();
         let connecting = connect(ConnectionOptions {
             server: "127.0.0.1".to_string(),
             port: Some(silent.local_addr().unwrap().port()),
-            timeout: Some(Duration::from_millis(50)),
+            timeout: Some(LIMIT),
             ..Default::default()
         });
 
-        let error = tokio::time::timeout(TIMEOUT, connecting)
+        let error = tokio::time::timeout(LIMIT * 2, connecting)
             .await
             .expect("should give up by itself")
             .err()
             .expect("connect should fail");
 
         assert!(matches!(error, MumbleConnectionError::TimedOut), "{error}");
+        // Timers are only accurate to a millisecond.
+        let waited = started.elapsed();
+        assert!(
+            (LIMIT..LIMIT + Duration::from_millis(10)).contains(&waited),
+            "waited {waited:?}"
+        );
     }
 
     #[tokio::test]
