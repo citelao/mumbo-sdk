@@ -27,7 +27,7 @@ const REACH: u128 = 256 - WINDOW as u128;
 
 #[derive(Debug, Clone)]
 pub(super) struct ReplayWindow {
-    /// The highest nonce accepted so far.
+    /// The highest nonce accepted so far, or latest resync'd peer nonce.
     top: u128,
     /// Bitmap of accepted nonces up to and including top.
     /// Bit `k` is set once the nonce `top - k` has been accepted; bit 0 is the top itself.
