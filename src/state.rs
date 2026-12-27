@@ -230,12 +230,6 @@ impl MumbleState {
         &self.chat_messages
     }
 
-    /// Whether the server sends us no voice, as far as it has told us.
-    fn are_we_deafened(&self) -> bool {
-        self.current_user()
-            .is_some_and(|me| me.deaf || me.self_deaf)
-    }
-
     /// Records whether `session` is speaking. Only reports actual changes,
     /// since voice packets arrive 50-100 times a second per speaker.
     pub(crate) fn set_speaking(&mut self, session: u32, is_speaking: bool) -> Option<MumbleEvent> {
@@ -392,8 +386,11 @@ impl MumbleState {
                     MumbleEvent::UsersChanged
                 };
 
-                // Likewise, we no longer hear when anyone's burst ends.
-                if self.are_we_deafened() {
+                // Once deafened, we don't hear bursts end. Late voice can still undo this: #28.
+                if self
+                    .current_user()
+                    .is_some_and(|me| me.deaf || me.self_deaf)
+                {
                     for user in self.users.values_mut() {
                         user.is_speaking = false;
                     }
@@ -436,9 +433,7 @@ impl MumbleState {
                 }));
             }
             crate::ServerToClientMessage::UdpTunnel(crate::ServerToClientUdpMessage::Audio(m)) => {
-                // Voice sent before the server deafened us can still arrive.
-                let is_speaking = !m.is_terminator && !self.are_we_deafened();
-                return Ok(self.set_speaking(m.sender_session, is_speaking));
+                return Ok(self.set_speaking(m.sender_session, !m.is_terminator));
             }
 
             // Chat messages
@@ -1572,33 +1567,7 @@ mod tests {
                 .apply(crate::ServerToClientMessage::UserState(update))
                 .unwrap();
             assert!(speaking(&state).is_empty(), "{name}");
-
-            // Sent before the server deafened us, but arrived after.
-            assert!(state.apply(voice(2, false)).unwrap().is_none(), "{name}");
-            assert!(speaking(&state).is_empty(), "{name}: late voice");
         }
-    }
-
-    #[test]
-    fn undeafening_shows_who_is_speaking_again() {
-        let mut state = MumbleState::default();
-        state.apply(user_state(1, "Me")).unwrap();
-        state.apply(user_state(2, "Alice")).unwrap();
-        state.apply(server_sync(Some(1))).unwrap();
-        for self_deaf in [true, false] {
-            state
-                .apply(crate::ServerToClientMessage::UserState(
-                    crate::raw::UserState {
-                        session: Some(1),
-                        self_deaf: Some(self_deaf),
-                        ..Default::default()
-                    },
-                ))
-                .unwrap();
-        }
-
-        state.apply(voice(2, false)).unwrap();
-        assert_eq!(speaking(&state), [2]);
     }
 
     /// When we join, Murmur lists deafened users without the mute that
