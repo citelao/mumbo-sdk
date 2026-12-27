@@ -266,12 +266,18 @@ async fn connect_to_any<T, F: Future<Output = io::Result<T>>>(
     let mut attempts = FuturesUnordered::new();
     for addr in addrs {
         attempts.push(connect(addr));
+        // Wait for either an existing attempt to finish or our
+        // `CONNECT_HEAD_START` timeout.
         match tokio::time::timeout(CONNECT_HEAD_START, attempts.next()).await {
             Ok(Some(Ok(connected))) => return Ok(connected),
+            // Error connecting; push the next address.
             Ok(Some(Err(e))) => error = e,
+            // Timeout; push the next address. (Never `None`: we just pushed one.)
             Ok(None) | Err(_) => {}
         }
     }
+    // After enqueuing all addresses, wait again, without a timeout now, for the
+    // first successful connection.
     while let Some(result) = attempts.next().await {
         match result {
             Ok(connected) => return Ok(connected),
