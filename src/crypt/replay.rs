@@ -31,7 +31,7 @@ pub(super) struct ReplayWindow {
     top: u128,
     /// Bitmap of accepted nonces up to and including top.
     /// Bit `k` is set once the nonce `top - k` has been accepted; bit 0 is the top itself.
-    seen: u64,
+    accepted: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +48,7 @@ impl ReplayWindow {
     pub(super) fn new(seed: u128) -> Self {
         Self {
             top: seed,
-            seen: u64::MAX,
+            accepted: u64::MAX,
         }
     }
 
@@ -72,7 +72,7 @@ impl ReplayWindow {
         // Up to 63 behind is within the replay window.
         if u32::from(behind) < WINDOW {
             // Inside the replay window, check if the nonce was already accepted.
-            let already_accepted = (self.seen >> behind) & 1 == 1;
+            let already_accepted = (self.accepted >> behind) & 1 == 1;
             if already_accepted {
                 return None;
             }
@@ -93,14 +93,14 @@ impl ReplayWindow {
         let ahead = nonce.wrapping_sub(self.top);
         if (1..=REACH).contains(&ahead) {
             self.advance(ahead);
-            self.seen |= 1;
+            self.accepted |= 1;
             Arrival::Ahead {
                 skipped: (ahead - 1) as u8,
             }
         } else {
             let behind = self.top.wrapping_sub(nonce);
             debug_assert!(behind < WINDOW.into(), "not a nonce `nonce_for` returned");
-            self.seen |= 1 << behind;
+            self.accepted |= 1 << behind;
             Arrival::Late
         }
     }
@@ -120,9 +120,9 @@ impl ReplayWindow {
     /// Moves the top `n` nonces ahead. None of those it passes, the new top included, has
     /// been accepted.
     fn advance(&mut self, n: u128) {
-        self.seen = u32::try_from(n)
+        self.accepted = u32::try_from(n)
             .ok()
-            .and_then(|n| self.seen.checked_shl(n))
+            .and_then(|n| self.accepted.checked_shl(n))
             .unwrap_or(0);
         self.top = self.top.wrapping_add(n);
     }
