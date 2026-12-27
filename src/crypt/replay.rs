@@ -81,8 +81,7 @@ impl ReplayWindow {
         } else {
             // Outside the replay window, so assume it is ahead of `top` instead.
             // Low bytes repeat every 256 nonces: e.g. 251 behind is 5 ahead.
-            // If the packet is actually older, the incorrect nonce will fail during tag
-            // authentication.
+            // If the packet is older, the incorrect nonce will fail tag authentication.
             let ahead = 256 - u128::from(behind);
             Some(self.top.wrapping_add(ahead))
         }
@@ -106,10 +105,8 @@ impl ReplayWindow {
         }
     }
 
-    /// The peer says the last nonce it used is `last_sent`. Raises the top to it and returns
-    /// how many nonces that skipped, none of them received yet.
-    ///
-    /// The top is never lowered: that would let nonces already accepted be accepted again.
+    /// Advances the replay window to the peer's latest nonce. Returns how far the window moved.
+    /// Ignores any attempt to move the window backwards, as that could allow packet replay.
     pub(super) fn resync(&mut self, last_sent: u128) -> u128 {
         let ahead = last_sent.wrapping_sub(self.top);
         // The counter wraps, so the further half of the nonce space counts as behind.
