@@ -380,11 +380,23 @@ impl MumbleState {
                     user.is_speaking = false;
                 }
                 log::info!("Updated user: {} (session: {})", user.name, user.session);
-                return Ok(Some(if is_newly_joined {
+                let event = if is_newly_joined {
                     MumbleEvent::UserJoined { user: user.clone() }
                 } else {
                     MumbleEvent::UsersChanged
-                }));
+                };
+
+                // Once deafened, we won't receive terminators; end all speech.
+                // TODO: late speech can undo this (#28)
+                if self
+                    .current_user()
+                    .is_some_and(|me| me.deaf || me.self_deaf)
+                {
+                    for user in self.users.values_mut() {
+                        user.is_speaking = false;
+                    }
+                }
+                return Ok(Some(event));
             }
             crate::ServerToClientMessage::UserRemove(m) => {
                 let Some(removed) = self.users.remove(&m.session) else {
@@ -1521,6 +1533,40 @@ mod tests {
                 .apply(crate::ServerToClientMessage::UserState(update))
                 .unwrap();
 
+            assert!(speaking(&state).is_empty(), "{name}");
+        }
+    }
+
+    /// Murmur sends us no voice while we're deafened, including terminators, so
+    /// deafening must end all speech instead.
+    #[test]
+    fn deafening_ourselves_stops_everyone_speaking() {
+        type Deafen = fn(&mut crate::raw::UserState);
+        let deafens: [(&str, Deafen); 2] = [
+            ("self-deafen", |m| m.self_deaf = Some(true)),
+            ("server deafen", |m| m.deaf = Some(true)),
+        ];
+        for (name, deafen) in deafens {
+            let mut state = MumbleState::default();
+            for (session, user) in [(1, "Me"), (2, "Alice"), (3, "Bob")] {
+                state.apply(user_state(session, user)).unwrap();
+            }
+            state.apply(server_sync(Some(1))).unwrap();
+            let mut update = crate::raw::UserState::default();
+            deafen(&mut update);
+
+            // Someone else deafening changes nothing for us.
+            state.apply(voice(2, false)).unwrap();
+            update.session = Some(3);
+            state
+                .apply(crate::ServerToClientMessage::UserState(update.clone()))
+                .unwrap();
+            assert_eq!(speaking(&state), [2], "{name}");
+
+            update.session = Some(1);
+            state
+                .apply(crate::ServerToClientMessage::UserState(update))
+                .unwrap();
             assert!(speaking(&state).is_empty(), "{name}");
         }
     }
