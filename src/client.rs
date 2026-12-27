@@ -1,4 +1,4 @@
-use futures_util::{Sink, SinkExt, Stream, StreamExt, TryStreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt, TryStreamExt, stream::FuturesUnordered};
 use prost::Message;
 use serde::Serialize;
 use std::io;
@@ -216,6 +216,10 @@ pub async fn get_server_stats(
     })
 }
 
+/// How long an address gets before we try the next one alongside it, as
+/// recommended by RFC 8305.
+const CONNECT_HEAD_START: Duration = Duration::from_millis(250);
+
 pub async fn connect(options: ConnectionOptions) -> Result<Connection, MumbleConnectionError> {
     match options.timeout {
         Some(limit) => tokio::time::timeout(limit, connect_untimed(options))
@@ -234,7 +238,8 @@ async fn connect_untimed(options: ConnectionOptions) -> Result<Connection, Mumbl
     log::info!("Connecting to server {} on port {}", server, port);
 
     let server_name = rustls::pki_types::ServerName::try_from(server.clone())?;
-    let tcp = tokio::net::TcpStream::connect((server.clone(), port)).await?;
+    let addrs = tokio::net::lookup_host((server.as_str(), port)).await?;
+    let tcp = connect_to_any(addrs, tokio::net::TcpStream::connect).await?;
     // Low latency matters more than fewer packets: voice may be tunnelled here.
     tcp.set_nodelay(true)?;
     // Voice goes over UDP to the same address the TCP connection reached.
@@ -247,6 +252,33 @@ async fn connect_untimed(options: ConnectionOptions) -> Result<Connection, Mumbl
         .await?;
 
     connect_over(tls, options, Some(udp_server)).await
+}
+
+/// Connects to whichever address answers first. Each gets a head start on the
+/// next, so an address that never answers (often IPv6 on a network that drops
+/// it) can't use up the whole [`ConnectionOptions::timeout`].
+async fn connect_to_any<T, F: Future<Output = io::Result<T>>>(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    connect: impl Fn(SocketAddr) -> F,
+) -> io::Result<T> {
+    let mut error = io::Error::new(io::ErrorKind::AddrNotAvailable, "No address found");
+    // Dropping this on return abandons the attempts that lost.
+    let mut attempts = FuturesUnordered::new();
+    for addr in addrs {
+        attempts.push(connect(addr));
+        match tokio::time::timeout(CONNECT_HEAD_START, attempts.next()).await {
+            Ok(Some(Ok(connected))) => return Ok(connected),
+            Ok(Some(Err(e))) => error = e,
+            Ok(None) | Err(_) => {}
+        }
+    }
+    while let Some(result) = attempts.next().await {
+        match result {
+            Ok(connected) => return Ok(connected),
+            Err(e) => error = e,
+        }
+    }
+    Err(error)
 }
 
 /// Runs the Mumble handshake and starts the connection over an already-open
@@ -846,6 +878,7 @@ mod tests {
     use crate::udp::testing::ServerCrypt;
     use crate::{TcpMessageId, UdpMessageId, raw, raw_udp};
     use prost::Message;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::time::Duration;
     use tokio::net::UdpSocket;
 
@@ -1142,6 +1175,63 @@ mod tests {
     async fn connect_times_out_after_10_seconds_by_default() {
         let waited = time_until_giving_up(ConnectionOptions::default()).await;
         assert_eq!(waited, Some(Duration::from_secs(10)));
+    }
+
+    const FIRST: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1);
+    const SECOND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 2);
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_never_answers_does_not_block_the_next() {
+        let start = tokio::time::Instant::now();
+        let connecting = connect_to_any([FIRST, SECOND], async |addr| {
+            if addr == FIRST {
+                std::future::pending::<()>().await;
+            }
+            Ok(addr)
+        });
+        let connected = tokio::time::timeout(TIMEOUT, connecting)
+            .await
+            .expect("should try the second address")
+            .unwrap();
+        assert_eq!(connected, SECOND);
+        assert_eq!(start.elapsed(), CONNECT_HEAD_START);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_address_can_still_win_after_its_head_start() {
+        let connecting = connect_to_any([FIRST, SECOND], async |addr| {
+            if addr == SECOND {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(CONNECT_HEAD_START * 2).await;
+            Ok(addr)
+        });
+        let connected = tokio::time::timeout(TIMEOUT, connecting).await.unwrap();
+        assert_eq!(connected.unwrap(), FIRST);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_address_moves_on_without_waiting() {
+        let start = tokio::time::Instant::now();
+        let connected = connect_to_any([FIRST, SECOND], async |addr| {
+            if addr == FIRST {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            Ok(addr)
+        });
+        assert_eq!(connected.await.unwrap(), SECOND);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fails_with_the_connection_error_when_no_address_works() {
+        let connecting = connect_to_any([FIRST, SECOND], async |_| {
+            // Still pending when the last head start ends.
+            tokio::time::sleep(CONNECT_HEAD_START * 3).await;
+            Err::<(), _>(io::ErrorKind::ConnectionRefused.into())
+        });
+        let error = connecting.await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
     }
 
     #[tokio::test(start_paused = true)]
