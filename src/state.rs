@@ -386,7 +386,8 @@ impl MumbleState {
                     MumbleEvent::UsersChanged
                 };
 
-                // Once deafened, we don't hear bursts end. Late voice can still undo this: #28.
+                // Once deafened, we won't receive terminators; end all speech.
+                // TODO: late speech can undo this (#28)
                 if self
                     .current_user()
                     .is_some_and(|me| me.deaf || me.self_deaf)
