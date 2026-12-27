@@ -27,17 +27,18 @@ const REACH: u128 = 256 - WINDOW as u128;
 
 #[derive(Debug, Clone)]
 pub(super) struct ReplayWindow {
-    /// The highest nonce authenticated so far.
+    /// The highest nonce accepted so far.
     top: u128,
+    /// Bitmap of accepted nonces up to and including top.
     /// Bit `k` is set once the nonce `top - k` has been accepted; bit 0 is the top itself.
     seen: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Arrival {
-    /// A new top. `skipped` nonces between the old top and it have not arrived.
+    /// A new top. `skipped` counts nonces between the old top and new top that never arrived.
     Ahead { skipped: u8 },
-    /// Filled a slot at or below the top.
+    /// Accepted a late nonce that was within the ReplayWindow.
     Late,
 }
 
@@ -56,19 +57,39 @@ impl ReplayWindow {
         self.top
     }
 
-    /// The one nonce a packet with this low byte can have, or `None` if that nonce was
-    /// already accepted.
-    pub(super) fn nonce_for(&self, low: u8) -> Option<u128> {
-        let behind = (self.top as u8).wrapping_sub(low);
+    /// Reconstructs a packet's full 16-byte nonce from the low byte sent with it.
+    ///
+    /// The 256 possible reconstructions are split into three cases:
+    /// - 63 nonces below top (late packets due to reordering)
+    /// - top itself, when low_byte matches the low byte of the highest accepted nonce
+    /// - 192 nonces after top (`top+1` nominally, larger skip if drops or reordering happen)
+    ///
+    /// Returns `None` if the nonce falls within the replay window and was already accepted.
+    pub(super) fn nonce_for(&self, low_byte: u8) -> Option<u128> {
+        // How far behind `top` the received low byte is, modulo 256. 0 means top itself.
+        let behind = (self.top as u8).wrapping_sub(low_byte);
+
+        // Up to 63 behind is within the replay window.
         if u32::from(behind) < WINDOW {
-            let open = (self.seen >> behind) & 1 == 0;
-            open.then(|| self.top.wrapping_sub(behind.into()))
+            // Inside the replay window, check if the nonce was already accepted.
+            let already_accepted = (self.seen >> behind) & 1 == 1;
+            if already_accepted {
+                return None;
+            }
+            // Otherwise reconstruct the full late nonce.
+            Some(self.top.wrapping_sub(behind.into()))
         } else {
-            Some(self.top.wrapping_add(behind.wrapping_neg().into()))
+            // Outside the replay window, so assume it is ahead of `top` instead.
+            // Low bytes repeat every 256 nonces: e.g. 251 behind is 5 ahead.
+            // If the packet is actually older, the incorrect nonce will fail during tag
+            // authentication.
+            let ahead = 256 - u128::from(behind);
+            Some(self.top.wrapping_add(ahead))
         }
     }
 
-    /// Records a nonce [`Self::nonce_for`] returned, once its tag has verified.
+    /// Accepts a nonce reconstructed by [`Self::nonce_for`]. Should only be called after the
+    /// nonce has been authenticated by verifying the tag.
     pub(super) fn accept(&mut self, nonce: u128) -> Arrival {
         let ahead = nonce.wrapping_sub(self.top);
         if (1..=REACH).contains(&ahead) {
