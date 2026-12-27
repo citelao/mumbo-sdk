@@ -36,7 +36,7 @@ pub(super) struct ReplayWindow {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Arrival {
-    /// A new top. `skipped` counts nonces between the old top and new top that never arrived.
+    /// A new top, reached by passing over `skipped` nonces that have not arrived yet.
     Ahead { skipped: u8 },
     /// Accepted a late nonce that was within the ReplayWindow.
     Late,
