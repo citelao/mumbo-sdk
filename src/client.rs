@@ -272,8 +272,10 @@ async fn connect_to_any<T, F: Future<Output = io::Result<T>>>(
             Ok(Some(Ok(connected))) => return Ok(connected),
             // Error connecting; push the next address.
             Ok(Some(Err(e))) => error = e,
-            // Timeout; push the next address. (Never `None`: we just pushed one.)
-            Ok(None) | Err(_) => {}
+            // Timeout; push the next address.
+            Err(_) => {}
+            // No attempts left to wait for (can't happen: we just pushed one); push next address
+            Ok(None) => {}
         }
     }
     // After enqueuing all addresses, wait again, without a timeout now, for the
