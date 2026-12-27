@@ -88,7 +88,7 @@ impl ReplayWindow {
     }
 
     /// Accepts a nonce reconstructed by [`Self::nonce_for`]. Should only be called after the
-    /// nonce has been authenticated by verifying the tag.
+    /// nonce has been authenticated.
     pub(super) fn accept(&mut self, nonce: u128) -> Arrival {
         let ahead = nonce.wrapping_sub(self.top);
         if (1..=REACH).contains(&ahead) {
