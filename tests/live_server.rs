@@ -63,6 +63,7 @@ fn connection_options(username: String, password: String) -> ConnectionOptions {
         password: Some(password),
         username: Some(username),
         client_release: None,
+        ..Default::default()
     }
 }
 

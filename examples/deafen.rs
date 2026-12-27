@@ -27,6 +27,7 @@ async fn deafen() -> Result<User, Box<dyn std::error::Error>> {
         username: Some(format!("deafen-example-{}", std::process::id())),
         // How the server lists us in its user info.
         client_release: Some("mumbo-sdk deafen example".into()),
+        ..Default::default()
     };
     let mut connection = connect(options).await?;
 
