@@ -771,11 +771,11 @@ async fn muting_mid_burst_stops_listeners_seeing_the_talker_speak() {
     .await;
 }
 
-/// Deafened, we don't hear the end of anyone's burst, so we must stop showing
-/// them as speaking anyway.
+/// Once deafened, we won't receive the talker's terminator, so we must stop
+/// showing them as speaking anyway.
 #[tokio::test]
 #[ignore = "needs a live Mumble server; see the top of this file"]
-async fn deafening_mid_burst_stops_showing_the_talker_as_speaking() {
+async fn deafening_mid_speech_stops_showing_the_talker_as_speaking() {
     let talker = join("talker").await;
     let mut listener = join("listener").await;
     let talker_session = my_session(&talker);

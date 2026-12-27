@@ -1537,8 +1537,8 @@ mod tests {
         }
     }
 
-    /// Murmur sends us no voice while we're deafened, including the packets that
-    /// would end others' bursts, so deafening must end them instead.
+    /// Murmur sends us no voice while we're deafened, including terminators, so
+    /// deafening must end all speech instead.
     #[test]
     fn deafening_ourselves_stops_everyone_speaking() {
         type Deafen = fn(&mut crate::raw::UserState);
